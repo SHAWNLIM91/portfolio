@@ -1,0 +1,19 @@
+{
+  "at": "2025-01-01T00:01:10+00:00",
+  "device_id": "p1s-synthetic-example",
+  "observations": [
+    {
+      "received_at": "2025-01-01T00:01:00+00:00",
+      "local_access": "connected",
+      "cloud_access": "unavailable",
+      "job": {
+        "id": "synthetic-storage-example",
+        "state": "PAUSE",
+        "progress_pct": 37,
+        "layer": 74,
+        "total_layers": 200
+      },
+      "error_codes": [83935248]
+    }
+  ]
+}

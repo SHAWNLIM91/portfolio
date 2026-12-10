@@ -1,0 +1,55 @@
+{
+  "scenario": "mock-anomaly",
+  "title": "모의 · 풀린 필라멘트 → 일시정지 확인",
+  "source": "mock",
+  "device_id": "p1s-mock",
+  "at": "2026-12-09T01:00:30+00:00",
+  "observations": [
+    {
+      "received_at": "2026-12-09T01:00:00+00:00",
+      "local_access": "connected",
+      "cloud_access": "connected",
+      "wifi_rssi_dbm": -47,
+      "job": {"id": "mock-job-0002", "state": "PRINTING", "progress_pct": 41, "layer": 212, "total_layers": 520,
+              "nozzle_c": 219, "bed_c": 60, "nozzle_target_c": 220, "bed_target_c": 60},
+      "storage": {"mounted": true, "readable": true, "writable": true},
+      "error_codes": []
+    },
+    {
+      "received_at": "2026-12-09T01:00:20+00:00",
+      "local_access": "connected",
+      "cloud_access": "connected",
+      "wifi_rssi_dbm": -47,
+      "job": {"id": "mock-job-0002", "state": "PRINTING", "progress_pct": 41, "layer": 213, "total_layers": 520,
+              "nozzle_c": 220, "bed_c": 60, "nozzle_target_c": 220, "bed_target_c": 60},
+      "storage": {"mounted": true, "readable": true, "writable": true},
+      "error_codes": []
+    }
+  ],
+  "camera": {
+    "available": true,
+    "source": "mock",
+    "frames": [
+      {"frame_id": "mock-f-101", "job_id": "mock-job-0002", "received_at": "2026-12-09T01:00:04+00:00",
+       "quality": "ok", "mock_finding": "normal"},
+      {"frame_id": "mock-f-102", "job_id": "mock-job-0002", "received_at": "2026-12-09T01:00:12+00:00",
+       "quality": "ok", "mock_finding": "loose_filament"},
+      {"frame_id": "mock-f-102-dup", "job_id": "mock-job-0002", "received_at": "2026-12-09T01:00:14+00:00",
+       "quality": "ok", "duplicate_of": "mock-f-102", "mock_finding": "loose_filament"},
+      {"frame_id": "mock-f-103", "job_id": "mock-job-0002", "received_at": "2026-12-09T01:00:22+00:00",
+       "quality": "ok", "mock_finding": "loose_filament"}
+    ]
+  },
+  "control": {"adapter": "mock", "response": "accepted"},
+  "post_command_observations": [
+    {
+      "received_at": "2026-12-09T01:00:36+00:00",
+      "local_access": "connected",
+      "cloud_access": "connected",
+      "job": {"id": "mock-job-0002", "state": "PAUSE", "progress_pct": 41, "layer": 213, "total_layers": 520,
+              "nozzle_c": 220, "bed_c": 60},
+      "storage": {"mounted": true, "readable": true, "writable": true},
+      "error_codes": []
+    }
+  ]
+}

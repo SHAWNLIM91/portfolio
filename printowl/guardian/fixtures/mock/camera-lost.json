@@ -1,0 +1,29 @@
+{
+  "scenario": "mock-camera-lost",
+  "title": "모의 · 출력 중 카메라 유실",
+  "source": "mock",
+  "device_id": "p1s-mock",
+  "at": "2026-12-09T01:00:30+00:00",
+  "observations": [
+    {
+      "received_at": "2026-12-09T01:00:20+00:00",
+      "local_access": "connected",
+      "cloud_access": "connected",
+      "job": {"id": "mock-job-0005", "state": "PRINTING", "progress_pct": 77, "layer": 400, "total_layers": 520,
+              "nozzle_c": 220, "bed_c": 60, "nozzle_target_c": 220, "bed_target_c": 60},
+      "storage": {"mounted": true, "readable": true, "writable": true},
+      "error_codes": []
+    }
+  ],
+  "camera": {
+    "available": false,
+    "source": "mock",
+    "frames": [
+      {"frame_id": "mock-f-401", "job_id": "mock-job-0005", "received_at": "2026-12-09T00:55:00+00:00",
+       "quality": "ok", "mock_finding": "loose_filament"},
+      {"frame_id": "mock-f-402", "job_id": "mock-job-0005", "received_at": "2026-12-09T00:55:10+00:00",
+       "quality": "ok", "mock_finding": "loose_filament"}
+    ]
+  },
+  "control": {"adapter": "mock", "response": "accepted"}
+}

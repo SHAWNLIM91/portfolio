@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">PrintOwl - Mint Pictogram</title>
+  <desc id="description">A small, curious owl and an enclosed printer drawn as simple mint-green shapes on deep teal.</desc>
+  <defs>
+    <linearGradient id="pictogram-bg" x1="13%" y1="0%" x2="87%" y2="100%">
+      <stop stop-color="#2b4f49"/>
+      <stop offset="1" stop-color="#122e2a"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="110" fill="url(#pictogram-bg)"/>
+
+  <!-- Printer block and window -->
+  <path d="M126 279q0-15 11-25l19-18q7-6 17-6h166q10 0 17 6l19 18q11 10 11 25v93q0 29-29 29H155q-29 0-29-29z" fill="#a2e8c5"/>
+  <path d="M145 258h222" fill="none" stroke="#3f7766" stroke-width="6" stroke-linecap="round"/>
+  <rect x="151" y="273" width="210" height="104" rx="19" fill="#1f443b"/>
+  <path d="M170 306h172" fill="none" stroke="#58917b" stroke-width="5" stroke-linecap="round"/>
+  <rect x="240" y="291" width="32" height="21" rx="6" fill="#baeccc"/>
+  <path d="M248 310h16l-5 9h-6z" fill="#baeccc"/>
+  <path d="M180 356h152" fill="none" stroke="#a2e8c5" stroke-width="7" stroke-linecap="round"/>
+  <rect x="242" y="335" width="28" height="17" rx="5" fill="#fcdd8b"/>
+  <path d="M315 387h17" fill="none" stroke="#3f7766" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Paired eyes and a short beak keep the expression gentle -->
+  <path d="M161 134V97q0-13 13-8l43 19q20-10 39-10t39 10l43-19q13-5 13 8v37q11 17 11 38 0 39-33 57-26 14-73 14t-73-14q-33-18-33-57 0-21 11-38z" fill="#a2e8c5" stroke="#1d3d35" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M174 112l27 12-22 15zm164 0-27 12 22 15z" fill="#79c5a8"/>
+  <path d="M212 129q25 0 44 21 19-21 44-21 36 0 36 32 0 30-36 44-21 8-44 8t-44-8q-36-14-36-44 0-32 36-32z" fill="#cef3d6"/>
+  <circle cx="214" cy="167" r="6" fill="#315b4e"/>
+  <circle cx="298" cy="167" r="6" fill="#315b4e"/>
+  <path d="M245 176q11-7 22 0l-9 13q-2 3-4 0z" fill="#d89d4c"/>
+  <path d="M215 250v-11m82 11v-11" fill="none" stroke="#fcdd8b" stroke-width="9" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,42 @@
+{
+  "scenario": "mock-printing-normal",
+  "title": "모의 · 정상 출력 중",
+  "source": "mock",
+  "device_id": "p1s-mock",
+  "at": "2026-12-09T01:00:30+00:00",
+  "observations": [
+    {
+      "received_at": "2026-12-09T01:00:00+00:00",
+      "local_access": "connected",
+      "cloud_access": "connected",
+      "wifi_rssi_dbm": -45,
+      "job": {"id": "mock-job-0001", "state": "PRINTING", "progress_pct": 40, "layer": 210, "total_layers": 520,
+              "nozzle_c": 219, "bed_c": 60, "nozzle_target_c": 220, "bed_target_c": 60},
+      "storage": {"mounted": true, "readable": true, "writable": true},
+      "error_codes": []
+    },
+    {
+      "received_at": "2026-12-09T01:00:20+00:00",
+      "local_access": "connected",
+      "cloud_access": "connected",
+      "wifi_rssi_dbm": -45,
+      "job": {"id": "mock-job-0001", "state": "PRINTING", "progress_pct": 41, "layer": 211, "total_layers": 520,
+              "nozzle_c": 220, "bed_c": 60, "nozzle_target_c": 220, "bed_target_c": 60},
+      "storage": {"mounted": true, "readable": true, "writable": true},
+      "error_codes": []
+    }
+  ],
+  "camera": {
+    "available": true,
+    "source": "mock",
+    "frames": [
+      {"frame_id": "mock-f-001", "job_id": "mock-job-0001", "received_at": "2026-12-09T01:00:04+00:00",
+       "quality": "ok", "mock_finding": "normal"},
+      {"frame_id": "mock-f-002", "job_id": "mock-job-0001", "received_at": "2026-12-09T01:00:14+00:00",
+       "quality": "ok", "mock_finding": "normal"},
+      {"frame_id": "mock-f-003", "job_id": "mock-job-0001", "received_at": "2026-12-09T01:00:24+00:00",
+       "quality": "ok", "mock_finding": "normal"}
+    ]
+  },
+  "control": {"adapter": "mock", "response": "accepted"}
+}

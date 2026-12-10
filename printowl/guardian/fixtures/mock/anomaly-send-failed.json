@@ -1,0 +1,41 @@
+{
+  "scenario": "mock-anomaly-send-failed",
+  "title": "모의 · 이상 → 전송 실패",
+  "source": "mock",
+  "device_id": "p1s-mock",
+  "at": "2026-12-09T01:00:30+00:00",
+  "observations": [
+    {
+      "received_at": "2026-12-09T01:00:00+00:00",
+      "local_access": "connected",
+      "cloud_access": "connected",
+      "job": {"id": "mock-job-0004", "state": "PRINTING", "progress_pct": 12, "layer": 60, "total_layers": 520,
+              "nozzle_c": 220, "bed_c": 60, "nozzle_target_c": 220, "bed_target_c": 60},
+      "storage": {"mounted": true, "readable": true, "writable": true},
+      "error_codes": []
+    },
+    {
+      "received_at": "2026-12-09T01:00:20+00:00",
+      "local_access": "connected",
+      "cloud_access": "connected",
+      "job": {"id": "mock-job-0004", "state": "PRINTING", "progress_pct": 12, "layer": 61, "total_layers": 520,
+              "nozzle_c": 220, "bed_c": 60, "nozzle_target_c": 220, "bed_target_c": 60},
+      "storage": {"mounted": true, "readable": true, "writable": true},
+      "error_codes": []
+    }
+  ],
+  "camera": {
+    "available": true,
+    "source": "mock",
+    "frames": [
+      {"frame_id": "mock-f-301", "job_id": "mock-job-0004", "received_at": "2026-12-09T01:00:08+00:00",
+       "quality": "ok", "mock_finding": "loose_filament"},
+      {"frame_id": "mock-f-302", "job_id": "mock-job-0004", "received_at": "2026-12-09T01:00:18+00:00",
+       "quality": "low", "mock_finding": "loose_filament"},
+      {"frame_id": "mock-f-303", "job_id": "mock-job-0004", "received_at": "2026-12-09T01:00:26+00:00",
+       "quality": "ok", "mock_finding": "loose_filament"}
+    ]
+  },
+  "control": {"adapter": "mock", "response": "failed"},
+  "post_command_observations": []
+}

@@ -1,0 +1,497 @@
+"""SQLite history store: spools, maintenance, hour baseline, jobs, incidents, pause attempts.
+
+The store never holds credentials. Pause attempts are claimed with a unique
+constraint so that one incident can hold at most one control attempt, even
+across restarts or concurrent evaluations (HARNESS: 명령 허용과 중복 제어 방지).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import sqlite3
+import threading
+
+from print_guardian import timestamp
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS spools (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    maker TEXT, product TEXT, material TEXT, color TEXT,
+    opened_on TEXT, last_dried_on TEXT, storage TEXT,
+    remaining_g REAL, remaining_source TEXT, note TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS maintenance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    part TEXT NOT NULL, kind TEXT NOT NULL, performed_on TEXT NOT NULL,
+    hours_at REAL, hours_source TEXT, note TEXT, related_incident_id TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hour_baseline (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hours REAL NOT NULL, as_of TEXT NOT NULL, source TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    job_key TEXT PRIMARY KEY,
+    device_id TEXT, job_id TEXT, source TEXT NOT NULL, scenario TEXT,
+    last_state TEXT, progress_pct REAL, layer REAL, total_layers REAL,
+    first_observed_at TEXT, last_observed_at TEXT,
+    spool_id INTEGER, result_note TEXT, user_check_note TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS incident_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id TEXT NOT NULL, job_key TEXT, source TEXT NOT NULL,
+    kind TEXT NOT NULL, observed_at TEXT, detail TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (incident_id, kind, detail)
+);
+CREATE TABLE IF NOT EXISTS pause_attempts (
+    device_id TEXT NOT NULL, job_id TEXT NOT NULL, incident_id TEXT NOT NULL,
+    claimed_at TEXT NOT NULL, adapter TEXT NOT NULL,
+    sent_at TEXT, transport TEXT, verification TEXT, verified_at TEXT,
+    detail TEXT,
+    PRIMARY KEY (device_id, job_id, incident_id)
+);
+CREATE TABLE IF NOT EXISTS live_documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document TEXT NOT NULL, received_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS link_documents (
+    device_id TEXT PRIMARY KEY,
+    document TEXT NOT NULL, saved_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS printer_profile (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    host TEXT NOT NULL,
+    serial TEXT NOT NULL,
+    camera_enabled INTEGER NOT NULL CHECK (camera_enabled IN (0, 1)),
+    keychain_account TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS weather_profile (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    label TEXT NOT NULL, latitude REAL NOT NULL, longitude REAL NOT NULL,
+    observation TEXT
+);
+CREATE TABLE IF NOT EXISTS job_weather (
+    job_key TEXT PRIMARY KEY,
+    observation TEXT NOT NULL, recorded_at TEXT NOT NULL
+);
+"""
+
+SPOOL_FIELDS = (
+    "maker", "product", "material", "color", "opened_on", "last_dried_on",
+    "storage", "remaining_g", "remaining_source", "note",
+)
+MAINTENANCE_FIELDS = (
+    "part", "kind", "performed_on", "hours_at", "hours_source", "note", "related_incident_id",
+)
+MAINTENANCE_PARTS = (
+    "노즐·핫엔드", "익스트루더", "카본 로드", "Z축 리드스크류", "벨트", "냉각팬",
+    "PTFE 튜브", "빌드 플레이트", "AMS", "microSD", "기타",
+)
+MAINTENANCE_KINDS = ("점검", "청소", "교체", "조정", "고장 대응")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _blank(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _number(value):
+    text = _blank(value)
+    if text is None:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    return parsed if parsed == parsed and parsed not in (float("inf"), float("-inf")) else None
+
+
+class Store:
+    def __init__(self, path=":memory:"):
+        self.path = str(path)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+
+    def close(self):
+        with self._lock:
+            self._conn.close()
+
+    def _rows(self, sql, params=()):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    def _one(self, sql, params=()):
+        rows = self._rows(sql, params)
+        return rows[0] if rows else None
+
+    # ---- spools -------------------------------------------------------
+    def add_spool(self, **fields):
+        values = {name: _blank(fields.get(name)) for name in SPOOL_FIELDS}
+        values["remaining_g"] = _number(fields.get("remaining_g"))
+        if values["remaining_g"] is None:
+            values["remaining_source"] = None
+        stamp = now_iso()
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO spools (%s, created_at, updated_at) VALUES (%s, ?, ?)"
+                % (", ".join(SPOOL_FIELDS), ", ".join("?" for _ in SPOOL_FIELDS)),
+                [values[name] for name in SPOOL_FIELDS] + [stamp, stamp],
+            )
+            return cursor.lastrowid
+
+    def update_spool(self, spool_id, **fields):
+        current = self.get_spool(spool_id)
+        if current is None:
+            return False
+        values = {name: _blank(fields.get(name, current[name])) for name in SPOOL_FIELDS}
+        values["remaining_g"] = _number(fields.get("remaining_g", current["remaining_g"]))
+        if values["remaining_g"] is None:
+            values["remaining_source"] = None
+        with self._lock:
+            self._conn.execute(
+                "UPDATE spools SET %s, updated_at = ? WHERE id = ?"
+                % ", ".join("%s = ?" % name for name in SPOOL_FIELDS),
+                [values[name] for name in SPOOL_FIELDS] + [now_iso(), spool_id],
+            )
+        return True
+
+    def get_spool(self, spool_id):
+        return self._one("SELECT * FROM spools WHERE id = ?", (spool_id,))
+
+    def list_spools(self):
+        return self._rows("SELECT * FROM spools ORDER BY id")
+
+    # ---- maintenance ---------------------------------------------------
+    def add_maintenance(self, **fields):
+        values = {name: _blank(fields.get(name)) for name in MAINTENANCE_FIELDS}
+        values["hours_at"] = _number(fields.get("hours_at"))
+        if values["hours_at"] is None:
+            values["hours_source"] = None
+        if not (values["part"] and values["kind"] and values["performed_on"]):
+            raise ValueError("part, kind and performed_on are required")
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO maintenance (%s, created_at) VALUES (%s, ?)"
+                % (", ".join(MAINTENANCE_FIELDS), ", ".join("?" for _ in MAINTENANCE_FIELDS)),
+                [values[name] for name in MAINTENANCE_FIELDS] + [now_iso()],
+            )
+            return cursor.lastrowid
+
+    def list_maintenance(self, part=None):
+        if part:
+            return self._rows("SELECT * FROM maintenance WHERE part = ? ORDER BY performed_on DESC, id DESC", (part,))
+        return self._rows("SELECT * FROM maintenance ORDER BY performed_on DESC, id DESC")
+
+    # ---- hour baseline ------------------------------------------------
+    def set_hour_baseline(self, hours, as_of, source):
+        parsed = _number(hours)
+        as_of, source = _blank(as_of), _blank(source)
+        if parsed is None or parsed < 0 or not as_of or not source:
+            raise ValueError("hours, as_of and source are required")
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO hour_baseline (hours, as_of, source, created_at) VALUES (?, ?, ?, ?)",
+                (parsed, as_of, source, now_iso()),
+            )
+            return cursor.lastrowid
+
+    def hour_baseline(self):
+        return self._one("SELECT * FROM hour_baseline ORDER BY id DESC LIMIT 1")
+
+    # ---- jobs -------------------------------------------------------------
+    def upsert_job(self, job_key, *, source, device_id=None, job_id=None, scenario=None,
+                   last_state=None, progress_pct=None, layer=None, total_layers=None,
+                   observed_at=None):
+        stamp = now_iso()
+        observed_time = timestamp(observed_at)
+        if observed_time is None:
+            observed_at = None
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._one("SELECT * FROM jobs WHERE job_key = ?", (job_key,))
+            if current is None:
+                self._conn.execute(
+                    "INSERT INTO jobs (job_key, device_id, job_id, source, scenario, last_state, progress_pct,"
+                    " layer, total_layers, first_observed_at, last_observed_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (job_key, device_id, job_id, source, scenario, last_state, progress_pct, layer,
+                     total_layers, observed_at, observed_at, stamp),
+                )
+            elif observed_time is not None:
+                first = current["first_observed_at"]
+                first_time = timestamp(first)
+                if first_time is None or observed_time < first_time:
+                    first = observed_at
+                last_time = timestamp(current["last_observed_at"])
+                if last_time is None or observed_time > last_time:
+                    self._conn.execute(
+                        "UPDATE jobs SET device_id = ?, job_id = ?, scenario = ?, last_state = ?, progress_pct = ?,"
+                        " layer = ?, total_layers = ?, first_observed_at = ?, last_observed_at = ?, updated_at = ?"
+                        " WHERE job_key = ?",
+                        (device_id, job_id, scenario, last_state, progress_pct, layer, total_layers,
+                         first, observed_at, stamp, job_key),
+                    )
+                elif first != current["first_observed_at"]:
+                    self._conn.execute(
+                        "UPDATE jobs SET first_observed_at = ? WHERE job_key = ?", (first, job_key),
+                    )
+        return self.get_job(job_key)
+
+    def extend_job_interval(self, job_key, observed_at):
+        """Move ``first_observed_at`` earlier only. Never touches state, progress or the latest bound.
+
+        Used after the latest snapshot was upserted, so an earlier same-job sample widens the
+        observed interval without being able to overwrite the recorded latest values.
+        """
+        observed_time = timestamp(observed_at)
+        if observed_time is None:
+            return self.get_job(job_key)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._one("SELECT * FROM jobs WHERE job_key = ?", (job_key,))
+            if current is None:
+                return None
+            first_time = timestamp(current["first_observed_at"])
+            if first_time is None or observed_time < first_time:
+                self._conn.execute("UPDATE jobs SET first_observed_at = ? WHERE job_key = ?", (observed_at, job_key))
+        return self.get_job(job_key)
+
+    def annotate_job(self, job_key, *, spool_id=None, result_note=None, user_check_note=None, clear_spool=False):
+        with self._lock:
+            current = self._one("SELECT * FROM jobs WHERE job_key = ?", (job_key,))
+            if current is None:
+                return None
+            spool = None if clear_spool else (int(spool_id) if _blank(spool_id) else current["spool_id"])
+            if spool is not None and self.get_spool(spool) is None:
+                raise ValueError("unknown spool")
+            self._conn.execute(
+                "UPDATE jobs SET spool_id = ?, result_note = ?, user_check_note = ?, updated_at = ? WHERE job_key = ?",
+                (
+                    spool,
+                    _blank(result_note) if result_note is not None else current["result_note"],
+                    _blank(user_check_note) if user_check_note is not None else current["user_check_note"],
+                    now_iso(), job_key,
+                ),
+            )
+        return self.get_job(job_key)
+
+    def get_job(self, job_key):
+        return self._one("SELECT * FROM jobs WHERE job_key = ?", (job_key,))
+
+    def list_jobs(self):
+        return self._rows("SELECT * FROM jobs ORDER BY updated_at DESC")
+
+    # ---- incident events ----------------------------------------------
+    def record_event(self, incident_id, kind, detail, *, source, job_key=None, observed_at=None):
+        """Idempotent: the same (incident, kind, detail) is stored once."""
+        text = json.dumps(detail, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO incident_events (incident_id, job_key, source, kind, observed_at, detail,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (incident_id, job_key, source, kind, observed_at, text, now_iso()),
+            )
+
+    def list_events(self, incident_id=None, job_key=None):
+        if incident_id:
+            rows = self._rows("SELECT * FROM incident_events WHERE incident_id = ? ORDER BY id", (incident_id,))
+        elif job_key:
+            rows = self._rows("SELECT * FROM incident_events WHERE job_key = ? ORDER BY id", (job_key,))
+        else:
+            rows = self._rows("SELECT * FROM incident_events ORDER BY id DESC LIMIT 200")
+        for row in rows:
+            row["detail"] = json.loads(row["detail"])
+        return rows
+
+    def record_live_vision_alert(self, job_key, alert):
+        """Keep the first repeat alert for a live job across worker or app restarts."""
+        detail = json.dumps(alert, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO incident_events (incident_id, job_key, source, kind, observed_at, detail, created_at)"
+                " SELECT ?, ?, 'live-lan', 'vision_live_alert', ?, ?, ?"
+                " WHERE NOT EXISTS (SELECT 1 FROM incident_events WHERE incident_id = ? AND kind = 'vision_live_alert')",
+                (alert["id"], job_key, alert["received_at"], detail, now_iso(), alert["id"]),
+            )
+
+    # ---- pause attempts -----------------------------------------------
+    def claim_attempt(self, device_id, job_id, incident_id, *, adapter, at):
+        """Atomically claim the single control attempt of an incident.
+
+        Returns (claimed, row). ``claimed`` is False when an attempt already
+        exists, in which case the stored attempt is returned unchanged.
+        """
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO pause_attempts (device_id, job_id, incident_id, claimed_at, adapter)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (device_id, job_id, incident_id, at, adapter),
+                )
+                claimed = True
+            except sqlite3.IntegrityError:
+                claimed = False
+            return claimed, self.get_attempt(device_id, job_id, incident_id)
+
+    def update_attempt(self, device_id, job_id, incident_id, **fields):
+        allowed = {"sent_at", "transport", "verification", "verified_at", "detail"}
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if "detail" in updates and not isinstance(updates["detail"], str):
+            updates["detail"] = json.dumps(updates["detail"], ensure_ascii=False, sort_keys=True)
+        if not updates:
+            return self.get_attempt(device_id, job_id, incident_id)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE pause_attempts SET %s WHERE device_id = ? AND job_id = ? AND incident_id = ?"
+                % ", ".join("%s = ?" % key for key in updates),
+                list(updates.values()) + [device_id, job_id, incident_id],
+            )
+        return self.get_attempt(device_id, job_id, incident_id)
+
+    def get_attempt(self, device_id, job_id, incident_id):
+        row = self._one(
+            "SELECT * FROM pause_attempts WHERE device_id = ? AND job_id = ? AND incident_id = ?",
+            (device_id, job_id, incident_id),
+        )
+        if row and row.get("detail"):
+            row["detail"] = json.loads(row["detail"])
+        return row
+
+    def list_attempts(self):
+        rows = self._rows("SELECT * FROM pause_attempts ORDER BY claimed_at DESC")
+        for row in rows:
+            if row.get("detail"):
+                row["detail"] = json.loads(row["detail"])
+        return rows
+
+    # ---- live documents -----------------------------------------------
+    def save_live_document(self, document):
+        text = json.dumps(document, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO live_documents (document, received_at) VALUES (?, ?)", (text, now_iso()),
+            )
+
+    def latest_live_document(self):
+        row = self._one("SELECT * FROM live_documents ORDER BY id DESC LIMIT 1")
+        if row is None:
+            return None
+        return {"document": json.loads(row["document"]), "received_at": row["received_at"]}
+
+    # ---- LAN link documents ---------------------------------------------
+    # Normalized observations received over the read-only LAN link, kept apart
+    # from manually posted Live documents so the two are never the same evidence.
+    def save_link_document(self, device_id, document):
+        text = json.dumps(document, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO link_documents (device_id, document, saved_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(device_id) DO UPDATE SET document = excluded.document, saved_at = excluded.saved_at",
+                (device_id, text, now_iso()),
+            )
+
+    def latest_link_document(self, device_id):
+        row = self._one("SELECT * FROM link_documents WHERE device_id = ?", (device_id,))
+        return json.loads(row["document"]) if row else None
+
+    def printer_profile(self):
+        profile = self._one("SELECT host, serial, camera_enabled, keychain_account FROM printer_profile WHERE id = 1")
+        if profile:
+            profile["camera_enabled"] = bool(profile["camera_enabled"])
+        return profile
+
+    def save_printer_profile(self, profile):
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO printer_profile (id, host, serial, camera_enabled, keychain_account)"
+                " VALUES (1, :host, :serial, :camera_enabled, :keychain_account)"
+                " ON CONFLICT(id) DO UPDATE SET host = excluded.host, serial = excluded.serial,"
+                " camera_enabled = excluded.camera_enabled, keychain_account = excluded.keychain_account",
+                profile,
+            )
+
+    def clear_printer_profile(self):
+        with self._lock:
+            self._conn.execute("DELETE FROM printer_profile WHERE id = 1")
+
+    # ---- installation-area weather --------------------------------------
+    def set_weather_location(self, label, latitude, longitude):
+        label = _blank(label)
+        lat, lon = _number(latitude), _number(longitude)
+        if not label or len(label) > 100 or lat is None or lon is None:
+            raise ValueError("a region label and coordinates are required")
+        if not -90 <= lat <= 90 or not -180 <= lon <= 180:
+            raise ValueError("coordinates are out of range")
+        lat, lon = round(lat, 3), round(lon, 3)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO weather_profile (id, label, latitude, longitude) VALUES (1, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET label = excluded.label, latitude = excluded.latitude,"
+                " longitude = excluded.longitude, observation = NULL"
+                " WHERE label != excluded.label OR latitude != excluded.latitude OR longitude != excluded.longitude",
+                (label, lat, lon),
+            )
+        return {"label": label, "latitude": lat, "longitude": lon}
+
+    def weather_location(self):
+        return self._one("SELECT label, latitude, longitude FROM weather_profile WHERE id = 1")
+
+    def clear_weather_location(self):
+        with self._lock:
+            self._conn.execute("DELETE FROM weather_profile WHERE id = 1")
+
+    def cached_weather(self, location):
+        row = self._one(
+            "SELECT observation FROM weather_profile WHERE id = 1 AND label = :label"
+            " AND latitude = :latitude AND longitude = :longitude", location,
+        )
+        return json.loads(row["observation"]) if row and row["observation"] else None
+
+    def save_weather_observation(self, location, observation):
+        text = json.dumps(observation, ensure_ascii=False, allow_nan=False)
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE weather_profile SET observation = :observation WHERE id = 1 AND label = :label"
+                " AND latitude = :latitude AND longitude = :longitude", {**location, "observation": text},
+            )
+            return cursor.rowcount == 1
+
+    def save_job_weather(self, job_key, observation):
+        """Keep the first checked weather report with a known live job."""
+        text = json.dumps(observation, ensure_ascii=False, allow_nan=False)
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO job_weather (job_key, observation, recorded_at)"
+                " SELECT job_key, ?, ? FROM jobs"
+                " WHERE job_key = ? AND source IN ('live', 'live-lan') AND job_id IS NOT NULL AND job_id != ''",
+                (text, now_iso(), job_key),
+            )
+            return cursor.rowcount == 1
+
+    def job_weather(self, job_key):
+        row = self._one("SELECT observation FROM job_weather WHERE job_key = ?", (job_key,))
+        return json.loads(row["observation"]) if row else None
+
+    # ---- demo data ------------------------------------------------------
+    def clear_mock_records(self):
+        """Remove mock-sourced incidents, attempts and jobs. Replay and user records stay."""
+        with self._lock:
+            self._conn.execute("DELETE FROM incident_events WHERE source = 'mock'")
+            self._conn.execute("DELETE FROM pause_attempts WHERE adapter = 'mock'")
+            self._conn.execute("DELETE FROM jobs WHERE source = 'mock' AND spool_id IS NULL"
+                               " AND result_note IS NULL AND user_check_note IS NULL")

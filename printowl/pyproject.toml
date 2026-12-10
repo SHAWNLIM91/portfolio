@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "printowl"
+dynamic = ["version"]
+description = "A local dashboard and print history for the Bambu Lab P1S."
+readme = "packaging/PUBLIC_README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+printowl = "guardian.__main__:installed_main"
+
+[tool.setuptools]
+packages = ["guardian"]
+py-modules = ["print_guardian"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = {attr = "guardian.__version__"}
+
+[tool.setuptools.package-data]
+guardian = ["fixtures/mock/*.json", "fixtures/replay/microsd-sample.json", "fixtures/ui/pictogram.svg"]

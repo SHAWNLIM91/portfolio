@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">PrintOwl - Indigo Ink</title>
+  <desc id="description">A gentle, hand-drawn owl in blue ink watches a star-shaped print from the lid of a printer.</desc>
+  <defs>
+    <linearGradient id="ink-bg" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop stop-color="#fffaed"/>
+      <stop offset=".5" stop-color="#f4effb"/>
+      <stop offset="1" stop-color="#cbc2ee"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="110" fill="url(#ink-bg)"/>
+
+  <!-- A single ink color for the outline and the interior details -->
+  <g fill="none" stroke="#354987" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M137 277q0-12 9-21l21-20q5-5 15-5h149q10 0 16 6l20 19q9 9 9 21v99q0 26-26 26H163q-26 0-26-26z"/>
+    <path d="M138 273q5-10 18-10h200q13 0 18 10" stroke-width="6"/>
+    <path d="M167 294q0-10 10-10l159 1q10 0 10 10v70q0 10-10 10H178q-10 0-10-10z" stroke-width="6"/>
+    <path d="M173 305h166m-156 54h145" stroke-width="4.5"/>
+    <path d="M244 300h24v11h-24z" fill="#f9f5e7" stroke-width="4.5"/>
+    <path d="M256 314v7" stroke-width="4.5"/>
+    <path d="M257 328q2 9 10 11-8 2-10 11-2-9-10-11 8-2 10-11z" fill="#354987" stroke-width="2.5"/>
+    <path d="M314 389h14" stroke-width="4"/>
+  </g>
+
+  <path d="M178 135q-6-19-5-39 0-8 7-5 23 8 40 20 18-9 36-9t36 9q17-12 40-20 7-3 7 5 1 20-5 39 15 20 15 42 0 34-27 51-25 16-66 16t-66-16q-27-17-27-51 0-22 15-42z" fill="#fcf8ea" stroke="#354987" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="none" stroke="#354987" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M184 105q9 4 19 12m125-12q-9 4-19 12"/>
+    <path d="M187 163q2-30 28-32 24-2 41 18 17-20 41-18 26 2 28 32" opacity=".72"/>
+    <path d="M206 163q8 9 16 0m69 0q8-9 16 0"/>
+    <path d="M249 177q7-5 14 0l-7 8z" fill="#354987" stroke-width="2.5"/>
+    <path d="M185 188q7 19 25 28m117-28q-7 19-25 28"/>
+    <path d="M236 215q5 4 10 0m20 0q5 4 10 0" opacity=".65"/>
+    <path d="M209 252q3-11 10-11t10 11m54 0q3-11 10-11t10 11" stroke-width="5.5"/>
+  </g>
+</svg>
