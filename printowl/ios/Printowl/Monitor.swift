@@ -43,6 +43,16 @@ struct ReadOnlySection: Decodable {
     let version: Int
     let section: String
     let cards: [Card]
+    let months: [String]?
+    let selectedMonth: String?
+    let page: Int?
+    let pageCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case version, section, cards, months, page
+        case selectedMonth = "selected_month"
+        case pageCount = "page_count"
+    }
 
     struct Card: Decodable {
         let title: String
@@ -78,6 +88,8 @@ struct PrinterSnapshot: Decodable {
     let bedC: Double?
     let bedTargetC: Double?
     let camera: CameraSnapshot
+    let filament: ActiveFilament?
+    let printSettings: ActivePrintSettings?
 
     var jobLabel: String {
         switch jobState {
@@ -88,6 +100,43 @@ struct PrinterSnapshot: Decodable {
         case "FAILED": return "출력 실패"
         case "CANCELED", "CANCELLED": return "출력 취소"
         default: return "출력 상태 확인 중"
+        }
+    }
+}
+
+struct ActiveFilament: Decodable {
+    let source: String
+    let amsUnit: Int?
+    let amsSlot: Int?
+    let material: String?
+    let colorHex: String?
+
+    var supply: String {
+        switch source {
+        case "external": return "외부 스풀"
+        case "none": return "로드된 공급원 없음"
+        case "ams":
+            if let amsUnit, let amsSlot { return "AMS \(amsUnit) · 슬롯 \(amsSlot)" }
+            return "AMS · 슬롯 확인 필요"
+        default: return "미수신"
+        }
+    }
+}
+
+struct ActivePrintSettings: Decodable {
+    let nozzleTargetC: Double?
+    let bedTargetC: Double?
+    let speedPct: Double?
+    let speedMode: Int?
+
+    var speedLabel: String? {
+        if let speedPct { return "\(speedPct.formatted())%" }
+        switch speedMode {
+        case 1: return "저소음"
+        case 2: return "표준"
+        case 3: return "스포츠"
+        case 4: return "최고속"
+        default: return nil
         }
     }
 }
@@ -128,6 +177,102 @@ struct VisionAlert: Decodable {
     let id: String
     let title: String
     let detail: String
+    let receivedAt: String?
+    let reviewedNormal: Bool?
+    let reminderNumber: Int?
+}
+
+struct SpoolFormFields: Encodable, Equatable {
+    var maker = ""
+    var product = ""
+    var material = ""
+    var color = ""
+    var openedOn: String?
+    var lastDriedOn: String?
+    var storage = ""
+    var remainingG: Double?
+    var remainingSource: String?
+    var note = ""
+}
+
+/// Features this app build expects from `GET /api/v1/version`.
+enum ServerCapability: String, CaseIterable, Identifiable {
+    case jobMonths = "job_months"
+    case spoolRegistration = "spool_registration"
+    case partMaintenance = "part_maintenance"
+    case activeFilament = "active_filament"
+    case visionReview = "vision_review"
+    case nativePush = "native_push"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .jobMonths: return "월별 작업 기록"
+        case .spoolRegistration: return "iPhone 스풀 등록"
+        case .partMaintenance: return "부품별 정비 기록"
+        case .activeFilament: return "공급 슬롯·출력 설정"
+        case .visionReview: return "경고 정상 확인"
+        case .nativePush: return "잠금 화면 알림"
+        }
+    }
+}
+
+struct ServerVersion: Equatable {
+    let version: String
+    let capabilities: Set<String>
+
+    var missing: [ServerCapability] {
+        ServerCapability.allCases.filter { !capabilities.contains($0.rawValue) }
+    }
+
+    init?(data: Data) {
+        struct Payload: Decodable {
+            let version: String
+            let capabilities: [String]
+        }
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: data),
+              (1...32).contains(payload.version.utf8.count),
+              payload.version.utf8.allSatisfy({ byte in
+                  (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+                      || byte == 43 || byte == 45 || byte == 46
+              }),
+              payload.capabilities.count <= 64,
+              payload.capabilities.allSatisfy({ name in
+                  (1...64).contains(name.utf8.count)
+                      && name.utf8.allSatisfy { byte in
+                          (97...122).contains(byte) || (48...57).contains(byte) || byte == 95
+                      }
+              }) else { return nil }
+        version = payload.version
+        capabilities = Set(payload.capabilities)
+    }
+}
+
+/// Result of the server version probe. Only `.outdated` (HTTP 404 on the version route) means
+/// the server predates this app; access and network failures never imply an old server.
+enum ServerCompatibility: Equatable {
+    case unconfigured
+    case checking
+    case supported(ServerVersion)
+    case outdated
+    case denied
+    case unavailable
+    case invalidResponse
+}
+
+enum AppBuild {
+    static var label: String {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let build = (info?["CFBundleVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        switch (version, build) {
+        case let (version?, build?): return "\(version) (빌드 \(build))"
+        case let (version?, nil): return "\(version) (빌드 확인 불가)"
+        case let (nil, build?): return "버전 확인 불가 (빌드 \(build))"
+        case (nil, nil): return "버전 확인 불가"
+        }
+    }
 }
 
 struct MonitorEndpoint {
@@ -160,11 +305,18 @@ struct MonitorEndpoint {
         guard privateHTTPS || simulatorLoopback else { return nil }
         components.scheme = scheme
         components.host = host
+        if scheme == "https", components.port == 443 { components.port = nil }
         components.path = ""
         base = components
     }
 
     var address: String { base.string ?? "" }
+
+    var host: String { base.host ?? "" }
+
+    func versionURL() throws -> URL {
+        try url(path: "/api/v1/version")
+    }
 
     func statusURL() throws -> URL {
         try url(path: "/api/v1/print")
@@ -174,9 +326,22 @@ struct MonitorEndpoint {
         try url(path: "/api/v1/frame.jpg", query: [URLQueryItem(name: "frame", value: frameID)])
     }
 
-    func sectionURL(_ section: PrintowlSection) throws -> URL {
+    func sectionURL(_ section: PrintowlSection, month: String? = nil, page: Int = 1) throws -> URL {
         guard section != .print, section != .settings else { throw MonitorError.invalidResponse }
-        return try url(path: "/api/v1/views/\(section.rawValue)")
+        var query: [URLQueryItem] = []
+        if section == .jobs {
+            if let month { query.append(URLQueryItem(name: "month", value: month)) }
+            if page > 1 { query.append(URLQueryItem(name: "page", value: String(page))) }
+        }
+        return try url(path: "/api/v1/views/\(section.rawValue)", query: query.isEmpty ? nil : query)
+    }
+
+    func spoolURL() throws -> URL { try url(path: "/api/v1/spools") }
+
+    func reviewURL() throws -> URL { try url(path: "/api/v1/vision/normal") }
+
+    func nativePushURL(_ action: NativePushAction) throws -> URL {
+        try url(path: "/api/v1/apns/\(action.rawValue)")
     }
 
     private func url(path: String, query: [URLQueryItem]? = nil) throws -> URL {
@@ -186,6 +351,10 @@ struct MonitorEndpoint {
         guard let url = components.url else { throw MonitorError.invalidResponse }
         return url
     }
+}
+
+enum NativePushAction: String, Equatable {
+    case status, register, unregister, test
 }
 
 enum MonitorError: Error {
@@ -211,6 +380,13 @@ final class PrinterMonitor: ObservableObject {
     @Published private var displayedFrame: DisplayedFrame?
     @Published private(set) var frameLoadingFailed = false
     @Published private(set) var connection = Connection.unconfigured
+    @Published private(set) var compatibility = ServerCompatibility.unconfigured
+    @Published private(set) var compatibilityCheckedAt: Date?
+    @Published private(set) var checkingCompatibility = false
+    @Published private(set) var compatibilityRequest = 0
+
+    private var compatibilityAddress: String?
+    private var compatibilityID = UUID()
 
     private struct DisplayedFrame {
         let id: String
@@ -234,16 +410,19 @@ final class PrinterMonitor: ObservableObject {
         }
     }
 
-    private let session: URLSession = {
+    private static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForRequest = 5
-        configuration.timeoutIntervalForResource = 6
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = resourceTimeout
         return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
-    }()
+    }
+
+    private let session = makeSession(requestTimeout: 5, resourceTimeout: 6)
+    private let pushTestSession = makeSession(requestTimeout: 23, resourceTimeout: 25)
     private var frameTask: Task<Void, Never>?
     private var frameExpiryTask: Task<Void, Never>?
     private var requestedFrame: String?
@@ -258,13 +437,139 @@ final class PrinterMonitor: ObservableObject {
         return response?.vision.alert
     }
 
-    func readSection(_ section: PrintowlSection, endpoint: MonitorEndpoint) async throws -> ReadOnlySection {
+    func requestCompatibilityCheck() {
+        guard !checkingCompatibility else { return }
+        compatibilityRequest &+= 1
+    }
+
+    /// Reads the server version while the app is active. Keeps the last result for the same
+    /// address while backgrounded and clears it when the address changes.
+    func checkCompatibility(address: String, active: Bool) async {
+        let id = UUID()
+        compatibilityID = id
+        checkingCompatibility = false
+        guard let endpoint = MonitorEndpoint(address) else {
+            compatibilityAddress = nil
+            compatibility = .unconfigured
+            compatibilityCheckedAt = nil
+            return
+        }
+        if compatibilityAddress != endpoint.address {
+            compatibilityAddress = endpoint.address
+            compatibility = .checking
+            compatibilityCheckedAt = nil
+        }
+        guard active else { return }
+        defer {
+            if compatibilityID == id { checkingCompatibility = false }
+        }
+        while !Task.isCancelled {
+            checkingCompatibility = true
+            let result = await probeVersion(endpoint)
+            guard !Task.isCancelled, compatibilityID == id else { return }
+            compatibility = result
+            compatibilityCheckedAt = .now
+            checkingCompatibility = false
+            switch result {
+            case .supported, .outdated:
+                try? await Task.sleep(for: .seconds(300))
+            default:
+                try? await Task.sleep(for: .seconds(20))
+            }
+        }
+    }
+
+    private func probeVersion(_ endpoint: MonitorEndpoint) async -> ServerCompatibility {
+        do {
+            let data = try await fetch(endpoint.versionURL(), mimeType: "application/json", sizeLimit: 4096)
+            guard let version = ServerVersion(data: data) else { return .invalidResponse }
+            return .supported(version)
+        } catch MonitorError.httpStatus(404) {
+            do {
+                let data = try await fetch(endpoint.statusURL(), mimeType: "application/json", sizeLimit: 64 * 1024)
+                let decoder = JSONDecoder()
+                decoder.keyDecodingStrategy = .convertFromSnakeCase
+                return try decoder.decode(MonitorResponse.self, from: data).version == 1 ? .outdated : .invalidResponse
+            } catch MonitorError.httpStatus(401), MonitorError.httpStatus(403) {
+                return .denied
+            } catch {
+                return .invalidResponse
+            }
+        } catch MonitorError.httpStatus(401), MonitorError.httpStatus(403) {
+            return .denied
+        } catch MonitorError.invalidResponse {
+            return .invalidResponse
+        } catch {
+            return .unavailable
+        }
+    }
+
+    func readSection(_ section: PrintowlSection, endpoint: MonitorEndpoint, month: String? = nil,
+                     page: Int = 1) async throws -> ReadOnlySection {
         let data = try await fetch(
-            endpoint.sectionURL(section), mimeType: "application/json", sizeLimit: 256 * 1024
+            endpoint.sectionURL(section, month: month, page: page), mimeType: "application/json", sizeLimit: 256 * 1024
         )
         let result = try JSONDecoder().decode(ReadOnlySection.self, from: data)
         guard result.version == 1, result.section == section.rawValue else { throw MonitorError.invalidResponse }
         return result
+    }
+
+    func registerSpool(_ fields: SpoolFormFields, requestID: UUID, endpoint: MonitorEndpoint) async throws {
+        struct Submission: Encodable { let requestId: String; let fields: SpoolFormFields }
+        struct Receipt: Decodable { let spool_id: Int }
+        let data = try await post(
+            Submission(requestId: requestID.uuidString.lowercased(), fields: fields),
+            url: endpoint.spoolURL(), origin: endpoint.address
+        )
+        guard try JSONDecoder().decode(Receipt.self, from: data).spool_id > 0 else {
+            throw MonitorError.invalidResponse
+        }
+    }
+
+    func markNormal(_ incidentID: String, endpoint: MonitorEndpoint) async throws {
+        struct Review: Encodable { let incidentId: String }
+        struct Receipt: Decodable { let accepted: Bool }
+        let data = try await post(Review(incidentId: incidentID), url: endpoint.reviewURL(), origin: endpoint.address)
+        guard try JSONDecoder().decode(Receipt.self, from: data).accepted else { throw MonitorError.invalidResponse }
+    }
+
+    func nativePushIsConfigured(at endpoint: MonitorEndpoint) async throws -> Bool {
+        struct Status: Decodable { let configured: Bool }
+        do {
+            let data = try await fetch(endpoint.nativePushURL(.status), mimeType: "application/json", sizeLimit: 2048)
+            return try JSONDecoder().decode(Status.self, from: data).configured
+        } catch MonitorError.httpStatus(404) {
+            return false
+        }
+    }
+
+    func changeNativePush(_ action: NativePushAction, registrationID: UUID, endpoint: MonitorEndpoint,
+                          token: Data? = nil) async throws {
+        struct NativePushRequest: Encodable { let registrationId: String; let deviceToken: String? }
+        struct Receipt: Decodable { let accepted: Bool }
+        let deviceToken = token?.map { String(format: "%02x", $0) }.joined()
+        let data = try await post(
+            NativePushRequest(registrationId: registrationID.uuidString.lowercased(), deviceToken: deviceToken),
+            url: endpoint.nativePushURL(action), origin: endpoint.address,
+            using: action == .test ? pushTestSession : nil
+        )
+        guard try JSONDecoder().decode(Receipt.self, from: data).accepted else { throw MonitorError.invalidResponse }
+    }
+
+    private func post<T: Encodable>(_ body: T, url: URL, origin: String, using alternative: URLSession? = nil) async throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(origin, forHTTPHeaderField: "Origin")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try encoder.encode(body)
+        let (data, result) = try await (alternative ?? session).data(for: request)
+        guard let http = result as? HTTPURLResponse else { throw MonitorError.invalidResponse }
+        guard http.statusCode == 200 else { throw MonitorError.httpStatus(http.statusCode) }
+        guard http.mimeType == "application/json", data.count <= 2048 else { throw MonitorError.invalidResponse }
+        return data
     }
 
     func run(address: String, active: Bool) async {

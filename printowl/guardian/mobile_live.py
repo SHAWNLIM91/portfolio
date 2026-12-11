@@ -17,6 +17,8 @@ Rules kept here (FR-25, AT-22 scope):
   evaluated ``last_received_at``), received between that job's first observation
   and that report. Remaining time is shown only for a current PRINTING or PAUSED
   job. Mock, replay and manual Live inputs never supply them.
+* A current supply slot, target temperatures and print speed require a fresh
+  active LAN job. A tray product ID describes the tray, not the slicer preset.
 * The camera is fresh only while receiving, with a valid receipt time and a full
   lowercase SHA-256 frame reference.
 * A missing value is ``None``; a reported ``0`` stays ``0``.
@@ -84,33 +86,51 @@ def _lan_entry(values, key, job_started, report_at):
 
 
 def _lan_job_fields(state, status, link, job_state):
-    """File name and remaining minutes, only from LAN fields of the evaluated job and report."""
+    """Project only fields attributable to the LAN job evaluated by the harness."""
     values = _mapping(link.get("values"))
     job_id = state.get("job_id")
     job = _mapping(state.get("job"))
     if not isinstance(job_id, str) or not job_id or values.get("job_id") != job_id or job.get("job_id") != job_id:
-        return None, None
+        return None, None, None, None
     # The link snapshot and the harness result may be taken at different instants. The LAN
     # values are used only when both describe the same last report.
     report_at = timestamp(link.get("last_report_at"))
     if report_at is None or report_at != timestamp(status.get("last_received_at")):
-        return None, None
+        return None, None, None, None
     # The stored job interval starts at the first observation of this job; a value received
     # before it belongs to an earlier job even when the report state still carries it.
     started = timestamp(job.get("first_observed_at"))
     if started is None:
-        return None, None
+        return None, None, None, None
     name = _text(_lan_entry(values, "file", started, report_at))
     if name is not None and job_id.startswith("lan-run:") and not job_id.startswith("lan-run:%s@" % name[:80]):
         name = None
     # Remaining time describes a running job only; a finished or idle job may still carry
     # the last value from while it ran. Fresh status is implied by a known job_state.
     remaining = None
+    filament = None
+    settings = None
     if job_state in ACTIVE_JOB_STATES:
         remaining = _number(_lan_entry(values, "remaining_min", started, report_at))
         if remaining is not None and remaining < 0:
             remaining = None
-    return name, remaining
+        # A P1S can reuse a work identifier across runs. Ignore values from
+        # before a later active transition even if the store retains that ID.
+        current_run = timestamp(values.get("print_settings_since"))
+        if current_run is not None and current_run <= report_at:
+            active_since = max(started, current_run)
+            candidate = _mapping(values.get("filament"))
+            selected = timestamp(candidate.get("received_at"))
+            if selected is not None and active_since <= selected <= report_at:
+                filament = {key: candidate.get(key) for key in (
+                    "source", "ams_unit", "ams_slot", "material", "color_hex", "profile_id", "received_at",
+                )}
+            reported = {field: _number(_lan_entry(values, field, active_since, report_at)) for field in (
+                "nozzle_target_c", "bed_target_c", "speed_mode", "speed_pct",
+            )}
+            if any(value is not None for value in reported.values()):
+                settings = {"source": "p1s-report", **reported}
+    return name, remaining, filament, settings
 
 
 def _status(state, source):
@@ -134,10 +154,14 @@ def _status(state, source):
         "job_state": job_state,
     }
     result.update({field: _number(observed.get(field)) for field in MEASUREMENTS})
-    name, remaining = (_lan_job_fields(state, status, link, job_state) if source == "live-lan" and not empty
-                       else (None, None))
+    name, remaining, filament, settings = (
+        _lan_job_fields(state, status, link, job_state) if source == "live-lan" and not empty
+        else (None, None, None, None)
+    )
     result["job_name"] = name
     result["remaining_min"] = remaining
+    result["filament"] = filament
+    result["print_settings"] = settings
     return result
 
 
@@ -198,5 +222,5 @@ def mobile_snapshot(state, camera=None):
     return {key: result[key] for key in (
         "source", "scenario", "job_name", "job_state", "status_fresh", "status_received_at", "connection_state",
         "progress_pct", "layer", "total_layers", "remaining_min",
-        "nozzle_c", "nozzle_target_c", "bed_c", "bed_target_c", "camera",
+        "nozzle_c", "nozzle_target_c", "bed_c", "bed_target_c", "camera", "filament", "print_settings",
     )}

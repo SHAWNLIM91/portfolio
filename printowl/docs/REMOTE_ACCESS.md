@@ -2,7 +2,7 @@
 
 프린터와 같은 네트워크에 연결된 Mac의 printowl이 P1S 상태와 최신 카메라 프레임을 수신합니다. 외부에서는 동일한 Tailscale 계정으로 iPhone 앱이나 브라우저를 열어 진행률, 카메라, 자동 비전 알림을 확인합니다. Mac이 깨어 있고 printowl과 Tailscale이 실행 중이어야 합니다.
 
-원격 연결은 Tailscale Serve의 HTTPS와 소유자 계정을 사용합니다. 읽기 전용 서비스는 Mac의 `127.0.0.1`에만 바인딩됩니다. 공유기 포트포워딩과 Tailscale Funnel은 구성에 필요하지 않습니다. 연결 주소에 발급한 HTTPS 인증서의 기기 이름과 tailnet DNS 이름은 공개 인증서 로그에 기록될 수 있습니다. [Tailscale HTTPS 설정](https://tailscale.com/docs/how-to/set-up-https-certificates)
+원격 연결은 Tailscale Serve의 HTTPS와 소유자 계정을 사용합니다. 서비스는 서버의 `127.0.0.1`에만 바인딩됩니다. 업데이트된 iPhone 앱은 동일한 소유자 권한으로 스풀을 등록하고 현재 Vision 경고에 정상 확인을 기록할 수 있습니다. 공유기 포트포워딩과 Tailscale Funnel은 구성에 필요하지 않습니다. 연결 주소에 발급한 HTTPS 인증서의 기기 이름과 tailnet DNS 이름은 공개 인증서 로그에 기록될 수 있습니다. [Tailscale HTTPS 설정](https://tailscale.com/docs/how-to/set-up-https-certificates)
 
 ## 소유자 설정
 
@@ -54,4 +54,6 @@ tailcli serve --bg --https=8443 http://127.0.0.1:8770
 tailscale serve --bg --https=8443 off
 ```
 
-개발 시뮬레이션에서 소유자 검증, 읽기 전용 경로, 상태 및 신규 프레임 요청을 검사합니다. 이 개발 세션에서는 프로젝트 권한으로 Tailscale 상태 조회가 차단됐습니다. 실제 HTTPS 활성화 여부와 iPhone 셀룰러 연결은 소유자 운영 세션에서 확인해야 합니다.
+개발 시뮬레이션에서 소유자 검증, 상태 및 프레임 요청, 스풀 등록 재시도와 정상 확인의 접근 경계를 검사합니다. 실제 iPhone에서의 새 기능 검증은 서버와 앱을 함께 업데이트한 뒤 수행합니다.
+
+Mac 설치본 0.1.13에는 잠금 화면용 APNs 런타임이 포함됩니다. Python 소스에서 운영할 때는 선택 항목 `.[push]`가 필요합니다. 권한이 있는 네이티브 iPhone 앱에서 Tailscale 소유자 인증으로 한 대를 등록합니다. 등록 토큰과 발송 기록은 서버 DB 옆의 접근 제한 폴더에 보존합니다. 일반 알림 문구만 보내며 Apple의 수락 응답은 iPhone의 실제 표시나 사용자 확인으로 집계하지 않습니다. [잠금 화면 설정](../ios/README.md#잠금-화면-알림)

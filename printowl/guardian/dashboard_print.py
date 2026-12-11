@@ -39,6 +39,34 @@ def _temperature(value, target):
             f"목표 {_number(target)} °C" if target is not None else "목표값 미수신")
 
 
+def _filament_summary(data):
+    if data["source"] != "live-lan" or data["job_state"] not in {"PRINTING", "PAUSED"}:
+        return ""
+    filament = data.get("filament") or {}
+    source = {
+        "ams": f"AMS {filament.get('ams_unit')} · 슬롯 {filament.get('ams_slot')}",
+        "external": "외부 스풀",
+        "none": "로드된 공급원 없음",
+    }.get(filament.get("source"), "공급원 미수신")
+    details = [filament[key] for key in ("material", "profile_id") if filament.get(key)]
+    if filament.get("color_hex"):
+        details.append("#" + filament["color_hex"])
+    settings = data.get("print_settings") or {}
+    nozzle, bed, speed = (
+        f"{_number(settings[key])}{unit}" if settings.get(key) is not None else "미수신"
+        for key, unit in (("nozzle_target_c", " °C"), ("bed_target_c", " °C"), ("speed_pct", "%"))
+    )
+    receipt = local_time(filament.get("received_at")) if filament.get("received_at") else None
+    source_detail = f" · {escape(' · '.join(details))}" if details else ""
+    receipt_html = f"<p class='note'>공급원 수신 {escape(receipt)}</p>" if receipt else ""
+    return (
+        "<section class='panel print-filament'><h2>현재 필라멘트</h2>"
+        f"<p>{escape(source)}{source_detail}</p>{receipt_html}"
+        f"<p>노즐 목표 {nozzle} · 베드 목표 {bed} · 속도 {speed}</p>"
+        "<p class='note'>장비 보고값 · 슬라이서 필라멘트 프리셋 미수신</p></section>"
+    )
+
+
 def render_print_status(data, alert):
     progress = data.get("progress_pct")
     progress_value = _number(progress)
@@ -75,6 +103,7 @@ def render_print_status(data, alert):
         f"<dl class='print-temperatures' aria-label='장비 온도'>"
         f"<div><dt>노즐</dt><dd>{nozzle}</dd><dd class='note'>{nozzle_target}</dd></div>"
         f"<div><dt>베드</dt><dd>{bed}</dd><dd class='note'>{bed_target}</dd></div></dl>"
+        f"{_filament_summary(data)}"
     )
 
 
@@ -114,7 +143,9 @@ PRINT_CSS = """
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
 .print-camera-heading { padding: 11px 15px; }
-.print-camera-heading h2, .print-job-heading h2, .print-alert h2 { font-size: 15px; line-height: 1.35; font-weight: 720; }
+.print-camera-heading h2, .print-job-heading h2, .print-alert h2, .print-filament h2 {
+    font-size: 15px; line-height: 1.35; font-weight: 720;
+}
 .print-camera-heading .status-pill, .print-job-heading .status-pill { flex-shrink: 0; font-size: 11px; min-height: 23px; }
 .print-camera-screen {
     aspect-ratio: 16 / 9; display: grid; place-items: center; overflow: hidden;

@@ -152,7 +152,9 @@ def _alert_content(state, status, vision, fresh):
         return "최근 상태 미확인", "수신 시각과 관측값을 확인하세요.", "warn"
     auto = state.get("auto_vision") or {}
     alert = auto.get("alert")
-    if alert:
+    if alert and alert.get("reviewed_normal") and auto.get("state") != "unavailable" and not auto.get("suspect_streak"):
+        return "사용자가 정상으로 확인함", "이 경고의 반복 알림을 종료했습니다.", "ok"
+    if alert and not alert.get("reviewed_normal"):
         return alert["title"], alert["detail"], "bad"
     if auto.get("state") == "unavailable":
         return "자동 Vision 판독 지연", auto.get("error") or "다음 프레임을 기다립니다.", "warn"

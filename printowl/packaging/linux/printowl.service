@@ -1,0 +1,21 @@
+[Unit]
+Description=printowl P1S read-only monitor
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/printowl
+EnvironmentFile=%h/.config/printowl/printer.env
+ExecStart=%h/.local/share/printowl/venv/bin/printowl serve \
+    --port 8765 --db %h/.local/share/printowl/print_guardian.sqlite3 \
+    --printer-host ${PRINTOWL_P1S_HOST} --printer-serial ${PRINTOWL_P1S_SERIAL} \
+    --camera --ca-file %h/.config/printowl/printer.cer \
+    --access-code-file %h/.config/printowl/access-code \
+    --remote-config %h/.config/printowl/remote.json
+UMask=0077
+KillSignal=SIGINT
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

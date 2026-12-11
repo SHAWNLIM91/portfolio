@@ -1,7 +1,7 @@
 """Read-only automatic Vision monitoring of the current P1S print (notification only).
 
 One background worker periodically asks the parent for the latest eligible camera
-frame, runs the existing local model on it and raises one in-app alert per job when
+frame, runs the existing local model on it and opens an alert when
 loose filament is seen on two consecutive, distinct, readable frames.
 
 Flow per step::
@@ -10,7 +10,7 @@ Flow per step::
     the same physical P1S, PRINTING, current job identity, fresh CameraLink frame)
     → rate limit + distinct frame check → analyze(jpeg) (one job in flight)
     → observe() again: same job, channels still eligible
-    → streak update → record_alert(job_key, alert) once per job runtime
+    → streak update → record_alert(job_key, alert) once per open incident
 
 Rules (HARNESS Decide/Report, FR-04, FR-07):
 
@@ -22,6 +22,7 @@ Rules (HARNESS Decide/Report, FR-04, FR-07):
   ``normal``. Nothing accumulates across connectivity breaks or jobs.
 * The alert stays visible while the same job keeps delivering eligible samples,
   is hidden while no eligible sample exists, and is forgotten when the job changes.
+* User review closes the current incident and resets the streak for a new one.
 * Nothing is sent to the printer: no pause, no command, no setting. JPEG bytes stay
   in memory for one inference and are never stored or copied into snapshots or alerts.
 * After ``stop()`` returns, ``record_alert`` is never called again.
@@ -133,6 +134,7 @@ class AutoVision:
         self._checked_at = None
         self._streak = []                   # [(frame_id, received_at datetime, received_at text)]
         self._alert = None                  # alert of the current job (kept while the job lasts)
+        self._reviewed_incident = None
         self._alert_visible = False
         self._last_inference = None
         self._recent = deque(maxlen=RECENT_FRAMES)
@@ -184,6 +186,7 @@ class AutoVision:
             self._job_key = job_key
             self._reset_streak()
             self._alert = None
+            self._reviewed_incident = None
             self._observation = None
             self._received_at = None
             self._recent.clear()
@@ -204,6 +207,15 @@ class AutoVision:
         self._alert_visible = False
         if error:
             self._counts["errors"] += 1
+
+    def resume_after_review(self, job_key, incident_id):
+        """Allow a new incident only after collecting a new pair of frames."""
+        with self._lock:
+            if self._job_key == job_key:
+                self._reviewed_incident = incident_id
+                self._alert = None
+                self._alert_visible = False
+                self._reset_streak()
 
     def _sample(self):
         """``(sample, error_code)``. Never raises."""
@@ -321,12 +333,14 @@ class AutoVision:
             if self._stop.is_set() or self._closed:
                 return True
             try:
-                self._record_alert(job_key, dict(alert, frame_ids=list(alert["frame_ids"])))
-                recorded = True
+                saved = self._record_alert(job_key, dict(alert, frame_ids=list(alert["frame_ids"])))
+                if isinstance(saved, dict):
+                    alert = saved
+                recorded = saved is not False
             except Exception:  # noqa: BLE001
                 recorded = False
         with self._lock:
-            if self._job_key != job_key:
+            if self._job_key != job_key or alert["id"] == self._reviewed_incident:
                 return True
             if recorded:
                 self._alert = alert

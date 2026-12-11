@@ -1,11 +1,12 @@
 """Persistence checks for spools, maintenance, hour baseline, jobs and attempts (AT-10/11/15/17 P0 scope)."""
 
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
 
-from guardian.store import Store
+from guardian.store import Store, latest_replacement
 
 
 class StoreTests(unittest.TestCase):
@@ -45,6 +46,43 @@ class StoreTests(unittest.TestCase):
             store.set_hour_baseline("625", "", "source")
         with self.assertRaises(ValueError):
             store.set_hour_baseline("abc", "2026-12-08", "source")
+
+    def test_maintenance_migrates_existing_date_only_records_and_keeps_part_histories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "store.sqlite3"
+            old = sqlite3.connect(path)
+            old.executescript("""
+                CREATE TABLE maintenance (
+                    id INTEGER PRIMARY KEY, part TEXT NOT NULL, kind TEXT NOT NULL, performed_on TEXT NOT NULL,
+                    hours_at REAL, hours_source TEXT, note TEXT, related_incident_id TEXT, created_at TEXT NOT NULL
+                );
+                INSERT INTO maintenance (part, kind, performed_on, note, created_at)
+                VALUES ('커스텀 PTFE 가이드', '교체', '2026-12-09', '기존 기록', '2026-12-09T00:00:00+00:00');
+            """)
+            old.close()
+            store = Store(path)
+            store.add_maintenance(part="커스텀 PTFE 가이드", kind="교체", performed_on="2026-12-10", performed_time="17:20",
+                                  hours_at="625", hours_source="장비 화면")
+            store.add_maintenance(part="커스텀 PTFE 가이드", kind="청소", performed_on="2026-12-11")
+            store.add_maintenance(part="노즐", kind="점검", performed_on="2026-12-11")
+            store.close()
+
+            reopened = Store(path)
+            try:
+                groups = reopened.maintenance_by_part()
+                self.assertEqual(set(groups), {"커스텀 PTFE 가이드", "노즐"})
+                guide = groups["커스텀 PTFE 가이드"]
+                self.assertEqual((guide[-1]["note"], guide[-1]["performed_time"]), ("기존 기록", None))
+                replacement = latest_replacement(guide)
+                self.assertEqual((replacement["performed_on"], replacement["performed_time"], replacement["hours_at"]),
+                                 ("2026-12-10", "17:20", 625.0))
+                self.assertIsNone(latest_replacement(groups["노즐"]))
+                reopened.add_maintenance(part="커스텀 PTFE 가이드", kind="교체", performed_on="2026-12-10")
+                replacement = latest_replacement(reopened.list_maintenance(part="커스텀 PTFE 가이드"))
+                self.assertEqual((replacement["performed_on"], replacement["performed_time"], replacement["hours_at"]),
+                                 ("2026-12-10", None, None))
+            finally:
+                reopened.close()
 
     def test_job_upsert_keeps_user_annotations_and_links_spool(self):
         store = Store()

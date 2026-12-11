@@ -37,7 +37,7 @@ class VisionIntegrationTests(unittest.TestCase):
         self.camera = Camera()
         self.app = App(self.store, link=self.link, camera=self.camera)
         self.tick = 0
-        self.app.auto_vision = AutoVision(self.app._vision_sample, self.store.record_live_vision_alert,
+        self.app.auto_vision = AutoVision(self.app._vision_sample, self.app._record_vision_alert,
                                          analyze=self.app._analyze_automatically, monotonic=lambda: self.tick)
 
     def report(self, **fields):
@@ -97,6 +97,52 @@ class VisionIntegrationTests(unittest.TestCase):
             self.assertTrue(self.app.auto_vision.step())
         self.assertEqual(self.app.auto_vision.snapshot()["suspect_streak"], 1)
         self.assertIsNone(self.app.auto_vision.snapshot()["alert"])
+
+    def test_normal_review_is_idempotent_and_new_evidence_opens_a_different_incident(self):
+        self.at -= timedelta(seconds=4)
+        self.report(task_id="42", gcode_state="RUNNING", mc_percent=24)
+        with patch("guardian.server.analyze_frame", side_effect=self.classify):
+            self.frame("first", 1)
+            self.app.auto_vision.step()
+            self.frame("second", 2)
+            self.app.auto_vision.step()
+            alert = self.app.remote_snapshot()["vision"]["alert"]
+            first = alert["id"]
+            self.assertEqual(alert["reminder_number"], 1)
+            self.assertFalse(alert["pause_ready"])
+            self.assertFalse(self.app.mark_vision_normal("not-current"))
+            self.assertTrue(self.app.mark_vision_normal(first))
+            self.assertTrue(self.app.mark_vision_normal(first))
+            self.assertTrue(self.app.remote_snapshot()["vision"]["alert"]["reviewed_normal"])
+            self.assertIsNone(self.app.remote_snapshot()["vision"]["alert"]["reminder_number"])
+            self.at += timedelta(seconds=6)
+            self.frame("third")
+            self.app.auto_vision.step()
+            self.assertEqual(self.app.remote_snapshot()["vision"]["alert"]["id"], first)
+            self.frame("fourth", 1)
+            self.app.auto_vision.step()
+            second = self.app.remote_snapshot()["vision"]["alert"]
+            self.assertNotEqual(second["id"], first)
+            self.assertFalse(second["reviewed_normal"])
+            self.assertFalse(self.app.mark_vision_normal(first))
+            self.report(gcode_state="PAUSE")
+            self.assertFalse(self.app.mark_vision_normal(second["id"]))
+
+    def test_reminder_schedule_and_pause_conditions(self):
+        from guardian.vision_review import pause_ready, reminder_number
+
+        self.assertEqual([reminder_number(seconds, active=True, reviewed_normal=False)
+                          for seconds in (0, 299, 300, 600, 900, 1200, 1500, 1799, 1800)],
+                         [1, 1, 2, 3, 4, 5, 6, 6, None])
+        self.assertIsNone(reminder_number(300, active=False, reviewed_normal=False))
+        self.assertIsNone(reminder_number(300, active=True, reviewed_normal=True))
+        allowed = dict(active=True, reviewed_normal=False, acknowledged=tuple(range(1, 7)), enabled=True, verified=True)
+        self.assertFalse(pause_ready(1799, **allowed))
+        self.assertTrue(pause_ready(1800, **allowed))
+        for key, value in (("active", False), ("reviewed_normal", True), ("verified", False), ("enabled", False),
+                           ("acknowledged", (1, 2, 3, 4, 5, 5))):
+            with self.subTest(key=key):
+                self.assertFalse(pause_ready(1800, **dict(allowed, **{key: value})))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,9 @@ readme = "packaging/PUBLIC_README.md"
 requires-python = ">=3.9"
 dependencies = []
 
+[project.optional-dependencies]
+push = ["httpx[http2]==0.28.1", "cryptography==51.0.1"]
+
 [project.scripts]
 printowl = "guardian.__main__:installed_main"
 

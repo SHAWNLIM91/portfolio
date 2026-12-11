@@ -39,7 +39,12 @@ with (scratch / "cpython.tar.zst").open("rb") as compressed:
 PY
 runtime_python="$scratch/python/install/bin/python3.12"
 pyinstaller_version=6.22.3
-build_python=(uv run --no-project --python "$runtime_python" --with "pyinstaller==$pyinstaller_version" -- python)
+push_requirements="$("$runtime_python" -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]["push"]))')"
+build_python=(uv run --no-project --python "$runtime_python" --with "pyinstaller==$pyinstaller_version")
+while IFS= read -r requirement; do
+    build_python+=(--with "$requirement")
+done <<< "$push_requirements"
+build_python+=(-- python)
 "${build_python[@]}" -m PyInstaller \
     --onedir --name printowl --target-architecture arm64 \
     --paths "$root" --add-data "$root/guardian/fixtures:guardian/fixtures" \
@@ -66,9 +71,18 @@ from pathlib import Path
 from shutil import copyfile
 import sys
 
+notices = Path(sys.argv[1])
 package = distribution("pyinstaller")
 notice = next(file for file in package.files if file.name == "COPYING.txt")
-copyfile(package.locate_file(notice), Path(sys.argv[1]) / "PyInstaller-COPYING.txt")
+copyfile(package.locate_file(notice), notices / "PyInstaller-COPYING.txt")
+for name in (
+    "anyio", "certifi", "cffi", "cryptography", "h11", "h2", "hpack", "httpcore",
+    "httpx", "hyperframe", "idna", "pycparser", "typing_extensions",
+):
+    package = distribution(name)
+    for notice in package.files:
+        if notice.name.startswith("LICENSE"):
+            copyfile(package.locate_file(notice), notices / f"{name}-{notice.name}")
 PY
 cat > "$notices/NOTICE.txt" <<EOF
 This app bundles CPython 3.12.16 from Astral's Python Build Standalone release 20261201.
@@ -78,6 +92,10 @@ Source release: https://github.com/astral-sh/python-build-standalone/releases/ta
 The bundled interpreter is started with the PyInstaller $pyinstaller_version bootloader.
 Its license and bootloader exception are in PyInstaller-COPYING.txt.
 Source release: https://github.com/pyinstaller/pyinstaller/releases/tag/v$pyinstaller_version
+
+Native APNs uses HTTPX (BSD-3-Clause) with HTTP/2 support and cryptography (Apache-2.0 OR BSD-3-Clause).
+Their license files and those of their bundled dependencies are included in this directory.
+Upstream projects: https://www.python-httpx.org/ and https://cryptography.io/
 EOF
 xcrun swiftc -parse-as-library -O -target arm64-apple-macos11.0 -framework AppKit -framework WebKit \
     "$root/packaging/macos/launcher.swift" -o "$app/Contents/MacOS/printowl"

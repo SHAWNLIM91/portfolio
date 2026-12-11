@@ -9,18 +9,30 @@ struct PrintowlApp: App {
     var body: some Scene {
         WindowGroup {
             MonitorScreen()
+                .environmentObject(notificationDelegate.nativeAlerts)
                 .preferredColorScheme(.dark)
         }
     }
 }
 
+@MainActor
 final class NotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    let nativeAlerts = NativeAlerts()
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        nativeAlerts.didRegister(token: deviceToken)
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        nativeAlerts.didFail(error)
     }
 
     func userNotificationCenter(
@@ -31,13 +43,142 @@ final class NotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotific
     }
 }
 
+@MainActor
+final class NativeAlerts: ObservableObject {
+    private static let addressKey = "NativePushServerAddress"
+    private static let idKey = "NativePushRegistrationID"
+
+    @Published private(set) var registeredAddress = UserDefaults.standard.string(forKey: addressKey)
+    @Published private(set) var busy = false
+    @Published private(set) var message: String?
+
+    private var pending: (PrinterMonitor, MonitorEndpoint)?
+    private var registrationTimeout: Task<Void, Never>?
+
+    private var registrationID: UUID {
+        if let value = UserDefaults.standard.string(forKey: Self.idKey), let id = UUID(uuidString: value) { return id }
+        let id = UUID()
+        UserDefaults.standard.set(id.uuidString, forKey: Self.idKey)
+        return id
+    }
+
+    func enable(at endpoint: MonitorEndpoint, monitor: PrinterMonitor) async {
+        guard !busy, registeredAddress == nil || registeredAddress == endpoint.address else { return }
+        busy = true
+        message = nil
+        do {
+            guard try await monitor.nativePushIsConfigured(at: endpoint) else {
+                message = "이 서버에 Apple 푸시 설정이 필요합니다."
+                busy = false
+                return
+            }
+            guard try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) else {
+                message = "iPhone 설정에서 printowl 알림을 허용하세요."
+                busy = false
+                return
+            }
+            register(monitor, at: endpoint)
+        } catch {
+            message = "푸시 설정을 확인할 수 없습니다. Tailscale 연결을 확인하세요."
+            busy = false
+        }
+    }
+
+    func refreshRegistration(monitor: PrinterMonitor) async {
+        guard !busy, let registeredAddress, let endpoint = MonitorEndpoint(registeredAddress) else { return }
+        let permission = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        guard !Task.isCancelled, !busy, self.registeredAddress == registeredAddress else { return }
+        guard [.authorized, .provisional, .ephemeral].contains(permission) else {
+            message = "iPhone 설정에서 printowl 알림을 허용하세요."
+            return
+        }
+        busy = true
+        register(monitor, at: endpoint)
+    }
+
+    private func register(_ monitor: PrinterMonitor, at endpoint: MonitorEndpoint) {
+        pending = (monitor, endpoint)
+        message = "iPhone을 등록하는 중입니다."
+        UIApplication.shared.registerForRemoteNotifications()
+        registrationTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, let self, pending != nil else { return }
+            pending = nil
+            busy = false
+            message = "Apple 푸시 연결을 확인하지 못했습니다. 알림 켜기를 다시 시도하세요."
+        }
+    }
+
+    func didRegister(token: Data) {
+        guard let (monitor, endpoint) = pending else { return }
+        pending = nil
+        registrationTimeout?.cancel()
+        Task {
+            defer { busy = false }
+            do {
+                try await monitor.changeNativePush(.register, registrationID: registrationID, endpoint: endpoint, token: token)
+                UserDefaults.standard.set(endpoint.address, forKey: Self.addressKey)
+                registeredAddress = endpoint.address
+                message = "이 iPhone을 등록했습니다. 테스트 알림으로 수신을 확인하세요."
+            } catch MonitorError.httpStatus(409) {
+                message = "서버에 이미 다른 iPhone이 등록되어 있습니다."
+            } catch {
+                message = "서버에 iPhone을 등록하지 못했습니다. 연결과 푸시 설정을 확인하세요."
+            }
+        }
+    }
+
+    func didFail(_ error: Error) {
+        guard pending != nil else { return }
+        pending = nil
+        registrationTimeout?.cancel()
+        busy = false
+        message = error.localizedDescription.localizedCaseInsensitiveContains("aps-environment")
+            ? "이 앱의 개발용 서명에 Apple 푸시 권한이 없습니다."
+            : "Apple 푸시에 등록하지 못했습니다. 앱 서명과 인터넷 연결을 확인하세요."
+    }
+
+    func sendTest(monitor: PrinterMonitor) async {
+        guard !busy, let registeredAddress, let endpoint = MonitorEndpoint(registeredAddress) else { return }
+        busy = true
+        message = "테스트 알림을 요청했습니다. 지금 화면을 잠글 수 있습니다."
+        defer { busy = false }
+        do {
+            try await monitor.changeNativePush(.test, registrationID: registrationID, endpoint: endpoint)
+            message = "Apple이 시험 발송을 접수했습니다. 잠금 화면이나 알림 센터에서 수신을 확인하세요."
+        } catch {
+            message = "시험 발송을 확인하지 못했습니다. 앱과 서버의 푸시 설정을 확인하세요."
+        }
+    }
+
+    func disable(monitor: PrinterMonitor) async {
+        guard !busy, let registeredAddress, let endpoint = MonitorEndpoint(registeredAddress) else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await monitor.changeNativePush(.unregister, registrationID: registrationID, endpoint: endpoint)
+            UIApplication.shared.unregisterForRemoteNotifications()
+            UserDefaults.standard.removeObject(forKey: Self.addressKey)
+            self.registeredAddress = nil
+            message = "이 iPhone의 잠금 화면 알림을 껐습니다."
+        } catch {
+            message = "서버의 등록 해제를 확인하지 못했습니다. 연결을 확인하고 다시 시도하세요."
+        }
+    }
+}
+
 private struct MonitorScreen: View {
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var nativeAlerts: NativeAlerts
     @StateObject private var monitor = PrinterMonitor()
     @AppStorage("ServerAddress") private var address = ""
     @AppStorage("ForegroundNotifications") private var notifications = false
     @AppStorage("LastNotifiedIncident") private var lastNotifiedIncident = ""
     @AppStorage("SelectedSection") private var section = PrintowlSection.print
+    @State private var reviewCandidate: VisionAlert?
+    @State private var reviewing = false
+    @State private var reviewMessage: String?
+    @State private var confirmedNormal: String?
 
     private static let accent = Color(red: 0.60, green: 0.33, blue: 1)
     private static let secondaryText = Color.white.opacity(0.66)
@@ -46,6 +187,12 @@ private struct MonitorScreen: View {
     private struct Polling: Equatable {
         let address: String
         let active: Bool
+    }
+
+    private struct CompatibilityPolling: Equatable {
+        let address: String
+        let active: Bool
+        let request: Int
     }
 
     private var snapshot: PrinterSnapshot? { monitor.response?.print }
@@ -85,21 +232,42 @@ private struct MonitorScreen: View {
         .task(id: Polling(address: address, active: scenePhase == .active)) {
             await monitor.run(address: address, active: scenePhase == .active)
         }
-        .onChange(of: monitor.visionAlert?.id) {
-            guard notifications, scenePhase == .active, let alert = monitor.visionAlert else { return }
-            let incident = "\(address)|\(alert.id)"
-            guard lastNotifiedIncident != incident else { return }
-            lastNotifiedIncident = incident
+        .task(id: CompatibilityPolling(address: address, active: scenePhase == .active,
+                                       request: monitor.compatibilityRequest)) {
+            await monitor.checkCompatibility(address: address, active: scenePhase == .active)
+        }
+        .task { await nativeAlerts.refreshRegistration(monitor: monitor) }
+        .onChange(of: notificationKey, initial: true) {
+            guard let key = notificationKey, let alert = monitor.visionAlert,
+                  lastNotifiedIncident != key else { return }
+            lastNotifiedIncident = key
             Task {
                 let content = UNMutableNotificationContent()
                 content.title = alert.title
                 content.body = alert.detail
                 content.sound = .default
                 try? await UNUserNotificationCenter.current().add(
-                    UNNotificationRequest(identifier: alert.id, content: content, trigger: nil)
+                    UNNotificationRequest(identifier: key, content: content, trigger: nil)
                 )
             }
         }
+        .onChange(of: monitor.visionAlert?.id) { reviewMessage = nil }
+        .confirmationDialog("이 경고를 정상으로 기록할까요?", isPresented: Binding(
+            get: { reviewCandidate != nil }, set: { if !$0 { reviewCandidate = nil } }
+        ), titleVisibility: .visible, presenting: reviewCandidate) { alert in
+            Button("정상으로 기록") { Task { await markNormal(alert) } }
+            Button("돌아가기", role: .cancel) {}
+        } message: { _ in
+            Text("현재 경고의 반복 알림을 종료합니다.")
+        }
+    }
+
+    private var notificationKey: String? {
+        guard notifications, scenePhase == .active, let alert = monitor.visionAlert,
+              nativeAlerts.registeredAddress != MonitorEndpoint(address)?.address,
+              alert.reviewedNormal != true, confirmedNormal != alert.id else { return nil }
+        if let number = alert.reminderNumber { return "\(address)|\(alert.id)|\(number)" }
+        return alert.reviewedNormal == nil ? "\(address)|\(alert.id)" : nil
     }
 
     @ViewBuilder
@@ -109,9 +277,18 @@ private struct MonitorScreen: View {
             if monitor.connection == .unconfigured {
                 setupCard
             } else {
+                if monitor.compatibility == .outdated {
+                    ServerUpdateNotice(section: .print, address: address,
+                                       checking: monitor.checkingCompatibility) {
+                        monitor.requestCompatibilityCheck()
+                    }
+                }
                 progressCard
                 cameraCard
                 visionCard
+                if monitor.statusIsCurrent && ["PRINTING", "PAUSED"].contains(snapshot?.jobState ?? "") {
+                    filamentCard
+                }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
                         temperatureCard("노즐", value: snapshot?.nozzleC, target: snapshot?.nozzleTargetC)
@@ -124,12 +301,14 @@ private struct MonitorScreen: View {
                 }
             }
         case .settings:
-            ConnectionSettings(address: $address, notifications: $notifications)
+            ConnectionSettings(address: $address, notifications: $notifications, monitor: monitor)
         default:
             if MonitorEndpoint(address) == nil {
                 setupCard
             } else {
-                SectionPanel(section: section, address: address, active: scenePhase == .active, monitor: monitor)
+                SectionPanel(section: section, address: address, active: scenePhase == .active, monitor: monitor,
+                             compatibility: monitor.compatibility,
+                             checkingCompatibility: monitor.checkingCompatibility)
             }
         }
     }
@@ -299,20 +478,62 @@ private struct MonitorScreen: View {
     }
 
     private func alertCard(_ alert: VisionAlert) -> some View {
-        Label {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(alert.title)
+        let normal = alert.reviewedNormal == true || confirmedNormal == alert.id
+        return VStack(alignment: .leading, spacing: 10) {
+            if normal {
+                Label("사용자가 정상으로 확인함", systemImage: "checkmark.circle")
+                    .font(.headline)
+                    .foregroundStyle(Self.accent)
+            } else {
+                Label(alert.title, systemImage: "exclamationmark.triangle.fill")
                     .font(.headline)
                     .foregroundStyle(Self.warning)
-                Text(alert.detail)
-                    .font(.subheadline)
+                Text(alert.detail).font(.subheadline)
+                if let time = displayTime(alert.receivedAt) {
+                    Text("판독 프레임 수신 \(time)").font(.footnote).foregroundStyle(.secondary)
+                }
+                if alert.reviewedNormal != nil {
+                    Button("정상으로 표시") { reviewCandidate = alert }
+                        .buttonStyle(.bordered)
+                        .disabled(reviewing)
+                }
             }
-        } icon: {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Self.warning)
+            if let reviewMessage { Text(reviewMessage).font(.footnote).foregroundStyle(.secondary) }
         }
-        .monitorCard(fill: Self.warning.opacity(0.09))
-        .accessibilityElement(children: .combine)
+        .monitorCard(fill: normal ? Self.accent.opacity(0.09) : Self.warning.opacity(0.09))
+    }
+
+    private func markNormal(_ alert: VisionAlert) async {
+        guard let endpoint = MonitorEndpoint(address), !reviewing else { return }
+        reviewing = true
+        reviewMessage = nil
+        defer { reviewing = false }
+        do {
+            try await monitor.markNormal(alert.id, endpoint: endpoint)
+            confirmedNormal = alert.id
+            reviewMessage = "정상 확인을 저장했습니다."
+        } catch MonitorError.httpStatus(409) {
+            reviewMessage = "출력이나 경고가 바뀌었습니다. 최신 상태를 확인하세요."
+        } catch {
+            reviewMessage = "정상 확인을 저장하지 못했습니다. 연결을 확인하고 다시 시도하세요."
+        }
+    }
+
+    private var filamentCard: some View {
+        let filament = snapshot?.filament
+        let settings = snapshot?.printSettings
+        return VStack(alignment: .leading, spacing: 7) {
+            Text("공급 중인 필라멘트").font(.headline).accessibilityAddTraits(.isHeader)
+            Text(filament?.supply ?? "미수신").font(.subheadline.weight(.semibold))
+            if let material = filament?.material { Text(material).font(.subheadline) }
+            if let color = filament?.colorHex { Text("색상 #\(color)").font(.footnote).foregroundStyle(.secondary) }
+            Text("P1S 출력 설정").font(.subheadline.weight(.semibold)).padding(.top, 5)
+            Text("노즐 목표 \(temperature(settings?.nozzleTargetC)) · 베드 목표 \(temperature(settings?.bedTargetC))")
+                .font(.subheadline)
+            Text("속도 \(settings?.speedLabel ?? "미수신") · 슬라이서 필라멘트 프로필 미수신")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .monitorCard()
     }
 
     private func temperatureCard(_ name: String, value: Double?, target: Double?) -> some View {
@@ -385,15 +606,28 @@ private struct SectionPanel: View {
     let address: String
     let active: Bool
     let monitor: PrinterMonitor
+    let compatibility: ServerCompatibility
+    let checkingCompatibility: Bool
 
     @State private var cards: [ReadOnlySection.Card]?
     @State private var receivedAt: Date?
     @State private var problem: String?
+    @State private var selectedMonth: String?
+    @State private var serverMonth: String?
+    @State private var months: [String] = []
+    @State private var page = 1
+    @State private var actualPage = 1
+    @State private var pageCount = 1
+    @State private var addingSpool = false
+    @State private var revision = 0
 
     private struct Reading: Equatable {
         let address: String
         let section: PrintowlSection
         let active: Bool
+        let month: String?
+        let page: Int
+        let revision: Int
     }
 
     var body: some View {
@@ -401,6 +635,34 @@ private struct SectionPanel: View {
             Text(section.title)
                 .font(.title2.weight(.bold))
                 .accessibilityAddTraits(.isHeader)
+            if compatibility == .outdated, [.jobs, .materials, .maintenance].contains(section) {
+                ServerUpdateNotice(section: section, address: address, checking: checkingCompatibility) {
+                    monitor.requestCompatibilityCheck()
+                }
+            }
+            if section == .materials {
+                Button { addingSpool = true } label: { Label("스풀 등록", systemImage: "plus") }
+                    .buttonStyle(.borderedProminent)
+            }
+            if section == .jobs, !months.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(months, id: \.self) { month in
+                            let selected = (cards == nil ? selectedMonth ?? serverMonth : serverMonth) == month
+                            Button {
+                                selectedMonth = month
+                                page = 1
+                            } label: {
+                                Text(monthLabel(month)).padding(.horizontal, 5)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(selected ? .purple : .secondary)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+            }
             if let problem {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(problem, systemImage: "exclamationmark.circle")
@@ -424,10 +686,35 @@ private struct SectionPanel: View {
             ForEach(Array((cards ?? []).enumerated()), id: \.offset) { _, card in
                 cardView(card)
             }
+            if section == .jobs, pageCount > 1, cards != nil {
+                HStack {
+                    Button("이전 기록") { changePage(actualPage - 1) }.disabled(actualPage == 1)
+                    Spacer()
+                    Text("\(actualPage) / \(pageCount)").monospacedDigit().foregroundStyle(.secondary)
+                    Spacer()
+                    Button("다음 기록") { changePage(actualPage + 1) }.disabled(actualPage == pageCount)
+                }
+                .buttonStyle(.bordered)
+            }
         }
-        .task(id: Reading(address: address, section: section, active: active)) {
+        .task(id: Reading(address: address, section: section, active: active, month: selectedMonth, page: page,
+                          revision: revision)) {
             await read()
         }
+        .sheet(isPresented: $addingSpool) {
+            SpoolRegistration(address: address, monitor: monitor) { revision += 1 }
+        }
+    }
+
+    private func changePage(_ target: Int) {
+        selectedMonth = selectedMonth ?? serverMonth
+        page = target
+    }
+
+    private func monthLabel(_ month: String) -> String {
+        let pieces = month.split(separator: "-")
+        guard pieces.count == 2, let number = Int(pieces[1]) else { return "날짜 미상" }
+        return "\(pieces[0])년 \(number)월"
     }
 
     private func cardView(_ card: ReadOnlySection.Card) -> some View {
@@ -492,9 +779,13 @@ private struct SectionPanel: View {
         guard active, let endpoint = MonitorEndpoint(address) else { return }
         while !Task.isCancelled {
             do {
-                let result = try await monitor.readSection(section, endpoint: endpoint)
+                let result = try await monitor.readSection(section, endpoint: endpoint, month: selectedMonth, page: page)
                 guard !Task.isCancelled else { return }
                 cards = result.cards
+                months = result.months ?? []
+                serverMonth = result.selectedMonth
+                actualPage = result.page ?? 1
+                pageCount = result.pageCount ?? 1
                 receivedAt = .now
                 problem = nil
             } catch {
@@ -511,16 +802,151 @@ private struct SectionPanel: View {
             case .httpStatus(401), .httpStatus(403):
                 cards = nil
                 receivedAt = nil
-                return "Tailscale 로그인 및 Mac의 조회 권한을 확인하세요."
+                return "Tailscale 로그인과 printowl 접근 권한을 확인하세요."
             case .httpStatus(404):
-                return "Mac의 printowl에서 이 조회 화면을 열 수 없습니다."
+                return "서버의 printowl에서 이 화면을 열 수 없습니다."
             case .invalidResponse:
-                return "Mac의 printowl에서 받은 화면 데이터를 확인할 수 없습니다."
+                return "서버에서 받은 화면 데이터를 확인할 수 없습니다."
             default:
                 break
             }
         }
-        return cards == nil ? "Mac의 printowl 연결을 확인하세요." : "갱신에 실패해 마지막 조회를 표시합니다."
+        return cards == nil ? "printowl 서버 연결을 확인하세요." : "갱신에 실패해 마지막 조회를 표시합니다."
+    }
+}
+
+private struct SpoolRegistration: View {
+    @Environment(\.dismiss) private var dismiss
+    let address: String
+    let monitor: PrinterMonitor
+    let completed: () -> Void
+    @State private var fields = SpoolFormFields()
+    @State private var remaining = ""
+    @State private var opened = false
+    @State private var openedDate = Date()
+    @State private var dried = false
+    @State private var driedDate = Date()
+    @State private var saving = false
+    @State private var problem: String?
+    @State private var previousFields: SpoolFormFields?
+    @State private var requestID = UUID()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("스풀 정보") {
+                    TextField("제조사", text: $fields.maker)
+                    TextField("제품", text: $fields.product)
+                    TextField("재질", text: $fields.material)
+                    TextField("색상", text: $fields.color)
+                }
+                Section("보관 및 잔량") {
+                    Toggle("개봉일 입력", isOn: $opened)
+                    if opened { DatePicker("개봉일", selection: $openedDate, displayedComponents: .date) }
+                    Toggle("마지막 건조일 입력", isOn: $dried)
+                    if dried { DatePicker("마지막 건조일", selection: $driedDate, displayedComponents: .date) }
+                    TextField("보관 방식", text: $fields.storage)
+                    TextField("잔량 (g)", text: $remaining).keyboardType(.decimalPad)
+                    TextField("메모", text: $fields.note, axis: .vertical)
+                }
+                if let problem { Text(problem).foregroundStyle(.orange) }
+            }
+            .disabled(saving)
+            .navigationTitle("스풀 등록")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("취소", role: .cancel) { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "저장 중" : "저장") { Task { await save() } }.disabled(saving)
+                }
+            }
+        }
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func dateString(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    private func save() async {
+        guard !saving, let endpoint = MonitorEndpoint(address) else { return }
+        var payload = fields
+        payload.openedOn = opened ? dateString(openedDate) : nil
+        payload.lastDriedOn = dried ? dateString(driedDate) : nil
+        let grams = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !grams.isEmpty {
+            guard let value = try? Double(grams, format: .number), value.isFinite, value >= 0 else {
+                problem = "잔량에는 0 이상의 숫자를 입력하세요."
+                return
+            }
+            payload.remainingG = value
+            payload.remainingSource = "사용자 입력"
+        }
+        if payload != previousFields {
+            requestID = UUID()
+            previousFields = payload
+        }
+        problem = nil
+        saving = true
+        defer { saving = false }
+        do {
+            try await monitor.registerSpool(payload, requestID: requestID, endpoint: endpoint)
+            completed()
+            dismiss()
+        } catch MonitorError.httpStatus(400) {
+            problem = "제조사, 제품, 재질, 색상 중 하나 이상을 입력하고 날짜와 잔량을 확인하세요."
+        } catch MonitorError.httpStatus(405), MonitorError.httpStatus(404) {
+            problem = "스풀 등록을 지원하는 printowl 서버로 업데이트하세요."
+        } catch {
+            problem = "저장을 확인하지 못했습니다. 연결을 확인한 뒤 같은 내용으로 다시 시도하세요."
+        }
+    }
+}
+
+/// Shown only when `GET /api/v1/version` returned 404, so the connected server predates this app.
+private struct ServerUpdateNotice: View {
+    let section: PrintowlSection
+    let address: String
+    let checking: Bool
+    let recheck: () -> Void
+
+    private var host: String { MonitorEndpoint(address)?.host ?? "저장된 주소" }
+
+    private var affected: String {
+        switch section {
+        case .print:
+            return "공급 슬롯·P1S 출력 설정, 경고 정상 확인, 잠금 화면 알림은 서버를 업데이트해야 사용할 수 있습니다. 진행률과 카메라는 계속 표시합니다."
+        case .jobs:
+            return "월별 탭과 월 전체 기록은 서버를 업데이트해야 표시됩니다. 현재 서버가 보내는 기록은 아래에 계속 표시합니다."
+        case .materials:
+            return "iPhone에서 스풀 등록은 서버를 업데이트해야 저장됩니다. 현재 필라멘트 정보는 아래에 계속 표시합니다."
+        case .maintenance:
+            return "부품별 정비 기록은 서버를 업데이트해야 표시됩니다. 현재 정비 정보는 아래에 계속 표시합니다."
+        default:
+            return "일부 기능은 서버를 업데이트해야 사용할 수 있습니다."
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("printowl 서버 업데이트 필요", systemImage: "arrow.triangle.2.circlepath")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(red: 1, green: 0.72, blue: 0.42))
+            Text("iPhone 앱 \(AppBuild.label)이 설치돼 있습니다. \(host)의 printowl 서버를 업데이트한 뒤 다시 확인하세요.")
+            Text(affected)
+                .foregroundStyle(.secondary)
+            Button(checking ? "확인 중" : "다시 확인", action: recheck)
+                .buttonStyle(.bordered)
+                .disabled(checking)
+        }
+        .font(.footnote)
+        .monitorCard(fill: Color(red: 1, green: 0.72, blue: 0.42).opacity(0.08))
     }
 }
 
@@ -539,10 +965,14 @@ private extension View {
 }
 
 private struct ConnectionSettings: View {
+    @EnvironmentObject private var nativeAlerts: NativeAlerts
     @Binding var address: String
     @Binding var notifications: Bool
+    @ObservedObject var monitor: PrinterMonitor
     @State private var draft = ""
     @State private var notificationFeedback: String?
+    @State private var pushAvailable = false
+    @State private var pushStatus = "푸시 상태를 확인하는 중입니다."
 
     private var endpoint: MonitorEndpoint? { MonitorEndpoint(draft) }
 
@@ -587,6 +1017,33 @@ private struct ConnectionSettings: View {
                 }
             }
             .monitorCard()
+            versionCard
+            VStack(alignment: .leading, spacing: 8) {
+                Label("잠금 화면 알림", systemImage: "bell.badge")
+                    .font(.headline)
+                if let linked = nativeAlerts.registeredAddress {
+                    if linked != MonitorEndpoint(address)?.address {
+                        Text("알림 서버 \(linked)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("테스트 알림") { Task { await nativeAlerts.sendTest(monitor: monitor) } }
+                        .buttonStyle(.bordered)
+                        .disabled(nativeAlerts.busy)
+                    Button("알림 끄기", role: .destructive) { Task { await nativeAlerts.disable(monitor: monitor) } }
+                        .disabled(nativeAlerts.busy)
+                } else if pushAvailable, let saved = MonitorEndpoint(address) {
+                    Button("알림 켜기") { Task { await nativeAlerts.enable(at: saved, monitor: monitor) } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(nativeAlerts.busy)
+                }
+                Text(nativeAlerts.message ?? (nativeAlerts.registeredAddress != nil ? "이 iPhone을 등록했습니다."
+                    : (monitor.compatibility == .outdated && !pushAvailable
+                        ? "연결된 서버를 업데이트하면 잠금 화면 알림을 켤 수 있습니다." : pushStatus)))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .monitorCard()
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("앱을 보고 있을 때 시스템 알림", isOn: Binding(
                     get: { notifications },
@@ -599,13 +1056,109 @@ private struct ConnectionSettings: View {
                         }
                     }
                 ))
-                Text(notificationFeedback ?? "앱 화면을 열어 둔 동안 감지한 새 경고를 표시합니다.")
+                Text(notificationFeedback ?? "앱이 열려 있으면 출력 이상 알림을 5분 간격으로 받습니다.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             .monitorCard()
         }
         .onAppear { draft = address }
+        .task(id: address) { await loadPushStatus() }
+    }
+
+    private var versionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("버전 및 호환성", systemImage: "info.circle")
+                .font(.headline)
+            versionRow("iPhone 앱", AppBuild.label)
+            versionRow("서버", serverVersionLabel)
+            Text(compatibilityDetail)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if let checkedAt = monitor.compatibilityCheckedAt {
+                Text("마지막 확인 \(checkedAt.formatted(date: .numeric, time: .standard))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if MonitorEndpoint(address) != nil {
+                Button(monitor.checkingCompatibility ? "확인 중" : "서버 버전 다시 확인") {
+                    monitor.requestCompatibilityCheck()
+                }
+                .buttonStyle(.bordered)
+                .disabled(monitor.checkingCompatibility)
+            }
+        }
+        .monitorCard()
+    }
+
+    private func versionRow(_ label: String, _ value: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(label).foregroundStyle(.secondary).fixedSize()
+                Spacer(minLength: 12)
+                Text(value).fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(label).foregroundStyle(.secondary)
+                Text(value)
+            }
+        }
+        .font(.subheadline)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var serverVersionLabel: String {
+        switch monitor.compatibility {
+        case .unconfigured: return "주소 저장 후 확인"
+        case .checking: return "확인 중"
+        case .supported(let server): return server.version
+        case .outdated: return "이전 버전 (버전 조회 미지원)"
+        case .denied: return "확인 불가 · 접근 거부"
+        case .unavailable: return "확인 불가 · 연결 실패"
+        case .invalidResponse: return "확인 불가 · 응답 오류"
+        }
+    }
+
+    private var compatibilityDetail: String {
+        let host = MonitorEndpoint(address)?.host ?? "저장된 서버"
+        switch monitor.compatibility {
+        case .unconfigured:
+            return "서버 주소를 저장하면 앱과 서버의 호환성을 확인합니다."
+        case .checking:
+            return "서버 버전을 확인하는 중입니다."
+        case .supported(let server):
+            let missing = server.missing
+            if missing.isEmpty { return "서버가 현재 앱 버전과 호환됩니다." }
+            return "\(missing.map(\.title).joined(separator: ", ")) 기능을 사용하려면 \(host)의 printowl을 업데이트하세요."
+        case .outdated:
+            return "\(host)의 printowl 서버를 업데이트하면 월별 작업 기록, iPhone 스풀 등록과 새 출력 화면을 사용할 수 있습니다."
+        case .denied:
+            return "Tailscale 로그인과 printowl 접근 권한을 확인하세요."
+        case .unavailable:
+            return "Tailscale 연결과 서버 실행 여부를 확인하세요."
+        case .invalidResponse:
+            return "서버 주소와 printowl 버전 응답을 확인하세요."
+        }
+    }
+
+    private func loadPushStatus() async {
+        pushAvailable = false
+        guard let saved = MonitorEndpoint(address) else {
+            pushStatus = "푸시를 설정하려면 먼저 서버 주소를 저장하세요."
+            return
+        }
+        pushStatus = "푸시 상태를 확인하는 중입니다."
+        do {
+            let configured = try await monitor.nativePushIsConfigured(at: saved)
+            guard !Task.isCancelled else { return }
+            pushAvailable = configured
+            pushStatus = configured
+                ? "이 iPhone에 출력 이상을 알립니다."
+                : "잠금 화면 알림에는 Apple 푸시 권한이 포함된 앱과 서버의 APNs 설정이 필요합니다."
+        } catch {
+            guard !Task.isCancelled else { return }
+            pushStatus = "서버의 푸시 상태를 읽지 못했습니다. Tailscale 연결을 확인하세요."
+        }
     }
 
     @MainActor

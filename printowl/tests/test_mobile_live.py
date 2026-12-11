@@ -25,7 +25,7 @@ HOST = "192.168.0.50"
 AT = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
 KEYS = {"source", "scenario", "job_name", "job_state", "status_fresh", "status_received_at", "connection_state",
         "progress_pct", "layer", "total_layers", "remaining_min", "nozzle_c", "nozzle_target_c", "bed_c",
-        "bed_target_c", "camera"}
+        "bed_target_c", "camera", "filament", "print_settings"}
 CAMERA_KEYS = {"fresh", "state", "status_label", "received_at", "frame_id"}
 
 
@@ -106,6 +106,70 @@ class LanStatusTests(unittest.TestCase):
         self.assertEqual(snap["remaining_min"], 95)
         self.assertEqual((snap["nozzle_c"], snap["nozzle_target_c"], snap["bed_c"], snap["bed_target_c"]),
                          (219.5, 220, 60, 60))
+
+    def test_current_ams_slot_and_settings_are_separate_from_tray_profile(self):
+        ams = {"tray_now": "5", "ams": [{"id": "1", "tray": [
+            {"id": "1", "tray_type": "PETG", "tray_info_idx": "GFG01", "tray_color": "3DA1FFFF",
+             "nozzle_temp_min": "220", "tag_uid": "keep-private", "tray_uuid": "keep-private"},
+        ]}]}
+        self.link.handle_payload(payload(task_id="77", gcode_state="RUNNING", ams=ams,
+                                         nozzle_target_temper=250, bed_target_temper=75, spd_lvl=2, spd_mag=100), AT)
+        self.link.handle_payload(payload(mc_percent=13, ams={"ams": [{"id": 1, "tray": [{"id": 1, "remain": 42}]}]}),
+                                 AT + timedelta(seconds=4))
+        snap = self.snap(AT + timedelta(seconds=5))
+        self.assertEqual(snap["filament"], {"source": "ams", "ams_unit": 2, "ams_slot": 2, "material": "PETG",
+                                            "color_hex": "3DA1FF", "profile_id": "GFG01", "received_at": AT.isoformat()})
+        self.assertEqual(snap["print_settings"], {"source": "p1s-report", "nozzle_target_c": 250, "bed_target_c": 75,
+                                                  "speed_mode": 2, "speed_pct": 100})
+        self.link.handle_payload(payload(mc_percent=14, ams={"ams": [{"id": 1, "tray": [
+            {"id": 1, "tray_type": "PLA", "tray_info_idx": "GFA00"},
+        ]}]}), AT + timedelta(seconds=6))
+        changed = self.snap(AT + timedelta(seconds=7))["filament"]
+        self.assertEqual((changed["material"], changed["profile_id"], changed["color_hex"]), ("PLA", "GFA00", None))
+
+    def test_supply_change_waits_for_fresh_job_and_switches_to_external_spool(self):
+        self.link.handle_payload(payload(task_id="77", gcode_state="RUNNING", ams={"tray_now": 0}), AT)
+        self.assertFalse(self.link.handle_payload(payload(
+            ams={"tray_now": "254"}, vt_tray={"id": "254", "tray_type": "PLA", "tray_color": "000000FF"},
+            spd_lvl="3", spd_mag="124"), AT + timedelta(seconds=1)))
+        waiting = self.snap(AT + timedelta(seconds=2))
+        self.assertEqual(waiting["status_received_at"], AT.isoformat())
+        self.assertIsNone(waiting["filament"])
+        self.link.handle_payload(payload(mc_percent=25), AT + timedelta(seconds=3))
+        self.assertFalse(self.link.handle_payload(payload(command="ams_filament_setting",
+            ams={"tray_now": 0}, spd_mag="200"), AT + timedelta(seconds=4)))
+        snap = self.snap(AT + timedelta(seconds=4))
+        self.assertEqual(snap["filament"], {"source": "external", "ams_unit": None, "ams_slot": None, "material": "PLA",
+                                            "color_hex": "000000", "profile_id": None,
+                                            "received_at": (AT + timedelta(seconds=1)).isoformat()})
+        self.assertEqual(snap["print_settings"]["speed_pct"], 124)
+        self.assertIsNone(snap["print_settings"]["bed_target_c"])
+
+    def test_unknown_slot_and_removal_do_not_reuse_tray_metadata(self):
+        self.link.handle_payload(payload(task_id="77", gcode_state="RUNNING", ams={
+            "tray_now": 0, "tray_exist_bits": "1", "ams": [{"id": "0", "tray": [
+                {"id": "0", "tray_type": "PLA", "tray_color": "FFFFFFFF"},
+            ]}]}), AT)
+        self.link.handle_payload(payload(mc_percent=30, ams={"tray_exist_bits": "0"}), AT + timedelta(seconds=2))
+        self.assertIsNone(self.snap(AT + timedelta(seconds=3))["filament"]["material"])
+        self.link.handle_payload(payload(mc_percent=31, ams={"tray_now": "255"}), AT + timedelta(seconds=4))
+        self.assertEqual(self.snap(AT + timedelta(seconds=5))["filament"]["source"], "none")
+        self.link.handle_payload(payload(mc_percent=32, ams={"tray_now": "128"}), AT + timedelta(seconds=6))
+        self.assertIsNone(self.snap(AT + timedelta(seconds=7))["filament"])
+
+    def test_new_run_with_reused_id_and_interruption_hide_previous_print_settings(self):
+        self.link.handle_payload(payload(task_id="77", gcode_state="RUNNING", ams={"tray_now": 1},
+                                         spd_lvl=1, spd_mag=50, nozzle_target_temper=230), AT)
+        stale = self.snap(AT + timedelta(seconds=61))
+        self.assertIsNone(stale["filament"])
+        self.assertIsNone(stale["print_settings"])
+        self.link.handle_payload(payload(task_id="77", gcode_state="FINISH"), AT + timedelta(seconds=62))
+        self.link.handle_payload(payload(task_id="77", gcode_state="RUNNING", bed_target_temper=45),
+                                 AT + timedelta(seconds=64))
+        new = self.snap(AT + timedelta(seconds=65))
+        self.assertIsNone(new["filament"])
+        self.assertEqual(new["print_settings"], {"source": "p1s-report", "bed_target_c": 45, "speed_mode": None,
+                                                 "speed_pct": None, "nozzle_target_c": None})
 
     def test_zero_is_kept_and_missing_is_none(self):
         self.link.handle_payload(payload(task_id="5", gcode_state="RUNNING", mc_percent=0, layer_num=0,

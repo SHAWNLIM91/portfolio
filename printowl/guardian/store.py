@@ -7,7 +7,8 @@ across restarts or concurrent evaluations (HARNESS: 명령 허용과 중복 제�
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
+import hashlib
 import json
 import sqlite3
 import threading
@@ -23,9 +24,13 @@ CREATE TABLE IF NOT EXISTS spools (
     remaining_g REAL, remaining_source TEXT, note TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS spool_registration_requests (
+    request_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, spool_id INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS maintenance (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     part TEXT NOT NULL, kind TEXT NOT NULL, performed_on TEXT NOT NULL,
+    performed_time TEXT,
     hours_at REAL, hours_source TEXT, note TEXT, related_incident_id TEXT,
     created_at TEXT NOT NULL
 );
@@ -87,17 +92,32 @@ SPOOL_FIELDS = (
     "storage", "remaining_g", "remaining_source", "note",
 )
 MAINTENANCE_FIELDS = (
-    "part", "kind", "performed_on", "hours_at", "hours_source", "note", "related_incident_id",
+    "part", "kind", "performed_on", "performed_time", "hours_at", "hours_source", "note", "related_incident_id",
 )
 MAINTENANCE_PARTS = (
-    "노즐·핫엔드", "익스트루더", "카본 로드", "Z축 리드스크류", "벨트", "냉각팬",
-    "PTFE 튜브", "빌드 플레이트", "AMS", "microSD", "기타",
+    "노즐", "핫엔드", "익스트루더", "카본 로드", "Z축 리드스크류", "벨트", "냉각팬",
+    "PTFE 튜브", "필라멘트 커터", "노즐 와이퍼", "빌드 플레이트", "AMS", "microSD", "노즐·핫엔드", "기타",
 )
 MAINTENANCE_KINDS = ("점검", "청소", "교체", "조정", "고장 대응")
 
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def maintenance_datetime(entry):
+    return " ".join(value for value in (entry["performed_on"], entry["performed_time"]) if value)
+
+
+def latest_replacement(entries):
+    """Return the last dated replacement, retaining time only when its order is known."""
+    replacement = next((entry for entry in entries if entry["kind"] == "교체"), None)
+    if replacement is None:
+        return None
+    same_day = [entry for entry in entries if entry["kind"] == "교체" and entry["performed_on"] == replacement["performed_on"]]
+    if len(same_day) > 1 and any(not entry["performed_time"] for entry in same_day):
+        return dict(replacement, performed_time=None, hours_at=None, hours_source=None)
+    return replacement
 
 
 def _blank(value):
@@ -118,6 +138,10 @@ def _number(value):
     return parsed if parsed == parsed and parsed not in (float("inf"), float("-inf")) else None
 
 
+class SpoolRequestConflict(ValueError):
+    """A previously saved registration ID was reused with different fields."""
+
+
 class Store:
     def __init__(self, path=":memory:"):
         self.path = str(path)
@@ -126,6 +150,11 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA)
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(maintenance)")}
+                if "performed_time" not in columns:
+                    self._conn.execute("ALTER TABLE maintenance ADD COLUMN performed_time TEXT")
 
     def close(self):
         with self._lock:
@@ -153,6 +182,25 @@ class Store:
                 [values[name] for name in SPOOL_FIELDS] + [stamp, stamp],
             )
             return cursor.lastrowid
+
+    def register_remote_spool(self, request_id, fields):
+        """Save validated input and its retry key in the same transaction."""
+        payload = json.dumps(fields, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            existing = self._one("SELECT payload_hash, spool_id FROM spool_registration_requests WHERE request_id = ?",
+                                 (request_id,))
+            if existing:
+                if existing["payload_hash"] != payload_hash:
+                    raise SpoolRequestConflict("registration request ID already used")
+                return existing["spool_id"]
+            spool_id = self.add_spool(**fields)
+            self._conn.execute(
+                "INSERT INTO spool_registration_requests (request_id, payload_hash, spool_id) VALUES (?, ?, ?)",
+                (request_id, payload_hash, spool_id),
+            )
+            return spool_id
 
     def update_spool(self, spool_id, **fields):
         current = self.get_spool(spool_id)
@@ -184,6 +232,13 @@ class Store:
             values["hours_source"] = None
         if not (values["part"] and values["kind"] and values["performed_on"]):
             raise ValueError("part, kind and performed_on are required")
+        if len(values["part"]) > 120 or not values["part"].isprintable():
+            raise ValueError("part name must be printable and at most 120 characters")
+        values["performed_on"] = date.fromisoformat(values["performed_on"]).isoformat()
+        if values["performed_time"]:
+            work_time = time.fromisoformat(values["performed_time"])
+            if work_time.isoformat(timespec="minutes") != values["performed_time"]:
+                raise ValueError("performed_time must use HH:MM")
         with self._lock:
             cursor = self._conn.execute(
                 "INSERT INTO maintenance (%s, created_at) VALUES (%s, ?)"
@@ -193,9 +248,16 @@ class Store:
             return cursor.lastrowid
 
     def list_maintenance(self, part=None):
+        order = " ORDER BY performed_on DESC, performed_time DESC, id DESC"
         if part:
-            return self._rows("SELECT * FROM maintenance WHERE part = ? ORDER BY performed_on DESC, id DESC", (part,))
-        return self._rows("SELECT * FROM maintenance ORDER BY performed_on DESC, id DESC")
+            return self._rows("SELECT * FROM maintenance WHERE part = ?" + order, (part,))
+        return self._rows("SELECT * FROM maintenance" + order)
+
+    def maintenance_by_part(self):
+        parts = {}
+        for entry in self.list_maintenance():
+            parts.setdefault(entry["part"], []).append(entry)
+        return parts
 
     # ---- hour baseline ------------------------------------------------
     def set_hour_baseline(self, hours, as_of, source):

@@ -9,13 +9,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from threading import Lock, Thread
+import sqlite3
+from threading import Event, Lock, Thread
 import traceback
 from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
-from guardian import harness
-from guardian.auto_vision import AutoVision, VisionSample
+from guardian import __version__, harness
+from guardian.auto_vision import AutoVision, VisionSample, alert_id
 from guardian.dashboard_observation import (CAMERA_POLL_SCRIPT, OBSERVATION_CSS, camera_panel, local_time, render_weather,
                                             weather_metadata, weather_readings, weather_settings)
 from guardian.dashboard_overview import overview_alert, render_overview
@@ -27,11 +28,13 @@ from guardian.live_input import normalize_live_document
 from guardian.live_link import not_configured_snapshot
 from guardian.local_vision import analyze_frame
 from guardian.mobile_live import mobile_snapshot
+from guardian.job_months import by_month, job_time, month_label, select_month
 from guardian.mobile_views import mobile_view, storage_history, storage_status
 from guardian.printer_setup import PrinterSetup, PrinterSetupError
 from guardian.scenarios import CATALOGUE, load_scenario
-from guardian.store import MAINTENANCE_KINDS, MAINTENANCE_PARTS, Store
+from guardian.store import MAINTENANCE_KINDS, MAINTENANCE_PARTS, Store, latest_replacement, maintenance_datetime
 from guardian.studio import StudioLauncher
+from guardian.vision_review import review_status
 from guardian.weather import WeatherService
 from print_guardian import evaluate, timestamp
 
@@ -261,8 +264,9 @@ class App:
         self.studio = studio or StudioLauncher()
         self.weather = weather or WeatherService(store)
         self._vision_lock = Lock()
+        self._vision_review_lock = Lock()
         self._vision_result = None
-        self.auto_vision = AutoVision(self._vision_sample, store.record_live_vision_alert, analyze=self._analyze_automatically)
+        self.auto_vision = AutoVision(self._vision_sample, self._record_vision_alert, analyze=self._analyze_automatically)
 
     def _connections(self):
         return self.printer_setup.active() if self.printer_setup else self._static_connections
@@ -286,6 +290,43 @@ class App:
         with self._vision_lock:
             return analyze_frame(jpeg)
 
+    @staticmethod
+    def _latest_vision_review(events):
+        incident = next((entry for entry in reversed(events) if entry["kind"] == "vision_live_alert"), None)
+        normal = next((entry for entry in reversed(events) if incident and entry["incident_id"] == incident["incident_id"]
+                       and entry["kind"] == "vision_review_normal"), None)
+        return incident, normal
+
+    def _record_vision_alert(self, job_key, alert):
+        with self._vision_review_lock:
+            incident, normal = self._latest_vision_review(self.store.list_events(job_key=job_key))
+            if incident and not normal:
+                return incident["detail"]
+            if normal:
+                reviewed_at = timestamp(normal["observed_at"] or normal["created_at"])
+                if timestamp(alert["received_at"]) <= reviewed_at:
+                    return False
+                alert["id"] = alert_id(f'{job_key}:{incident["incident_id"]}')
+            self.store.record_live_vision_alert(job_key, alert)
+            return alert
+
+    def mark_vision_normal(self, incident_id):
+        with self._vision_review_lock:
+            state = self._lan_state(read_only=True)
+            status = state.get("status", {})
+            if (status.get("freshness") != "fresh" or status.get("current_job_state") != "PRINTING"
+                    or not state.get("job_key")):
+                return False
+            incident, normal = self._latest_vision_review(state["events"])
+            if not incident or incident["incident_id"] != incident_id:
+                return False
+            if not normal:
+                self.store.record_event(incident_id, "vision_review_normal", {"decision": "normal"},
+                                        source="live-lan", job_key=state["job_key"],
+                                        observed_at=datetime.now(timezone.utc).isoformat())
+                self.auto_vision.resume_after_review(state["job_key"], incident_id)
+            return True
+
     def remote_snapshot(self):
         state = self._lan_state(read_only=True)
         auto = state.get("auto_vision", {})
@@ -293,12 +334,13 @@ class App:
         return {"version": 1, "print": mobile_snapshot(state), "vision": {
             "state": auto.get("state", "waiting"), "observation": auto.get("observation"),
             "received_at": auto.get("received_at"),
-            "alert": {key: alert[key] for key in ("id", "title", "detail", "received_at")} if alert else None,
+            "alert": {key: alert.get(key) for key in ("id", "title", "detail", "received_at", "reviewed_normal",
+                                                     "reminder_number", "pause_ready")} if alert else None,
         }}
 
-    def remote_view(self, section):
+    def remote_view(self, section, month=None, page=1):
         state = self._lan_state(read_only=True) if section in {"dashboard", "preflight", "jobs"} else None
-        return mobile_view(section, store=self.store, state=state, weather=self.weather.snapshot)
+        return mobile_view(section, store=self.store, state=state, weather=self.weather.snapshot, month=month, page=page)
 
     def remote_frame(self, frame_id):
         camera = self.camera
@@ -401,13 +443,14 @@ class App:
         if (result["status"]["current_job_state"] == "PRINTING" and result["status"]["freshness"] == "fresh"
                 and base.get("camera_link", {}).get("fresh")):
             if auto["job_key"] == result["job_key"] or auto["job_key"] is None:
-                stored = next((event["detail"] for event in result["events"] if event["kind"] == "vision_live_alert"), None)
-                result["auto_vision"] = dict(auto, alert=stored or auto["alert"])
+                incident, normal = self._latest_vision_review(result["events"])
+                alert = review_status(incident, normal, auto, at=at, window=self.auto_vision.window) if incident else None
+                result["auto_vision"] = dict(auto, alert=alert or auto["alert"])
         result["notes"] = ["P1S LAN 보고와 로컬 카메라를 사용하는 알림 전용 모드입니다."]
         return result
 
     # ---- rendering -----------------------------------------------------
-    def render(self, scenario, auto_pause, message=None, message_level="ok", view="dashboard"):
+    def render(self, scenario, auto_pause, message=None, message_level="ok", view="dashboard", month=None):
         view = view if view in VIEWS else "dashboard"
         scenario = scenario if scenario in CATALOGUE else DEFAULT_SCENARIO
         auto_pause = auto_pause and scenario.startswith("mock-")
@@ -442,7 +485,7 @@ class App:
             if not state["empty"]:
                 parts.append(self._job_record(state, scenario, auto_pause))
                 parts.append(self._events(state))
-            parts.extend([self._jobs_list(scenario), "</div>"])
+            parts.extend([self._jobs_list(scenario, auto_pause, month), "</div>"])
         elif view == "materials":
             parts.append("<div class='view-grid'>%s%s</div>" % (self._spools(scenario, auto_pause), self._environment()))
         elif view == "maintenance":
@@ -882,30 +925,49 @@ class App:
                 "<p class='note'>입력하지 않은 항목은 정보 부족으로 표시합니다. 사용량 차감 추정은 하지 않습니다.</p></section>") % (table, hidden)
 
     def _maintenance(self, scenario, auto_pause):
-        rows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-            e(m["performed_on"]), e(m["part"]), e(m["kind"]),
-            e("%s h (%s)" % (num(m["hours_at"]), m["hours_source"] or "출처 없음") if m["hours_at"] is not None else "Unknown"),
-            e(m["related_incident_id"] or "—"), e(m["note"] or "—")) for m in self.store.list_maintenance())
-        table = ("<table><tr><th>날짜</th><th>부품</th><th>유형</th><th>당시 누적시간</th><th>관련 사건</th><th>메모</th></tr>%s</table>" % rows
-                 if rows else "<p class='note'>정비 기록 없음</p>")
-        parts = "".join("<option>%s</option>" % e(p) for p in MAINTENANCE_PARTS)
+        history = self.store.maintenance_by_part()
+        groups = []
+        for part, entries in history.items():
+            replacement = latest_replacement(entries)
+            last_change = "최근 교체 " + maintenance_datetime(replacement) if replacement else "교체 기록 없음"
+            rows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+                e(maintenance_datetime(entry)), e(entry["kind"]),
+                e("%s h (%s)" % (num(entry["hours_at"]), entry["hours_source"] or "출처 없음")
+                  if entry["hours_at"] is not None else "미기록"),
+                e(entry["related_incident_id"] or "—"), e(entry["note"] or "—")) for entry in entries)
+            groups.append(("<details open><summary>%s · %s</summary><div class='table-scroll'>"
+                           "<table><thead><tr><th>작업 일시</th><th>유형</th><th>당시 누적시간</th><th>관련 사건</th><th>메모</th>"
+                           "</tr></thead><tbody>%s</tbody></table></div></details>") % (e(part), e(last_change), rows))
+        part_names = dict.fromkeys((*MAINTENANCE_PARTS, *history))
+        parts = "".join("<option value='%s'></option>" % e(part) for part in part_names)
         kinds = "".join("<option>%s</option>" % e(k) for k in MAINTENANCE_KINDS)
         hidden = "<input type='hidden' name='scenario' value='%s'><input type='hidden' name='auto_pause' value='%s'>" % (e(scenario), "on" if auto_pause else "off")
-        return ("<section class='wide' id='maintenance-records'><h2>정비 이력</h2>%s<h3>정비 기록 추가</h3><form class='inline' method='post' action='/maintenance'>%s"
-                "<label>부품<select name='part'>%s</select></label><label>유형<select name='kind'>%s</select></label><label>작업일<input name='performed_on' type='date' required></label>"
+        return ("<section class='wide' id='maintenance-records'><h2>부품별 정비 이력</h2>%s<h3>정비 기록 추가</h3>"
+                "<form class='inline' method='post' action='/maintenance'>%s"
+                "<label>부품명<input name='part' list='maintenance-parts' maxlength='120' placeholder='기존 부품 선택 또는 새 이름 입력' required>"
+                "<datalist id='maintenance-parts'>%s</datalist></label><label>유형<select name='kind'>%s</select></label>"
+                "<label>작업일<input name='performed_on' type='date' required></label><label>작업 시각<input name='performed_time' type='time'></label>"
                 "<label>당시 누적시간<input name='hours_at' type='number' step='0.1' min='0'></label>"
                 "<label>시간 출처<input name='hours_source'></label><label>관련 사건 ID<input name='related_incident_id'></label>"
-                "<label>조치 내용<input name='note'></label><div><button type='submit'>정비 기록 저장</button></div></form>"
-                "<p class='note'>정기 정비 알림과 상태 기반 권고(P1)는 제조사 기준과 이력이 확보된 뒤 적용합니다. 지금은 사용자가 실제로 한 작업만 기록합니다.</p></section>") % (table, hidden, parts, kinds)
+                "<label>조치 내용<input name='note'></label><div><button type='submit'>정비 기록 저장</button></div></form></section>") % (
+                    "".join(groups) or "<p class='note'>정비 기록 없음</p>", hidden, parts, kinds)
 
-    def _jobs_list(self, scenario):
+    def _jobs_list(self, scenario, auto_pause=False, month=None):
         live = scenario in LIVE_SCENARIOS
-        rows = "".join("<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+        months, groups = by_month(j for j in self.store.list_jobs() if (j["source"] in LIVE_SOURCES) == live)
+        selected = select_month(month, months)
+        tabs = "".join("<a href='%s'%s>%s <span class='note'>(%d)</span></a> " % (
+            e(view_url(scenario, auto_pause, "jobs", month=m["token"])),
+            " aria-current='page'" if m["token"] == selected else "", e(m["label"]), m["count"]) for m in months)
+        rows = "".join("<tr><td>%s</td><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            e(job_time(j).strftime("%Y-%m-%d %H:%M") if job_time(j) else "날짜 미확인"),
             e(j["job_key"]), badge(SOURCE.get(j["source"], j["source"]), "info"), e(j["job_id"] or "Unknown"), e(JOB_STATE.get(j["last_state"])),
             e(j["last_observed_at"] or "Unknown"), e("#%s" % j["spool_id"] if j["spool_id"] else "—"), e(j["result_note"] or "—"))
-            for j in self.store.list_jobs() if (j["source"] in LIVE_SOURCES) == live)
-        return ("<section class='wide'><h2>작업 기록 목록</h2>%s</section>" % (
-            "<table><tr><th>작업 키</th><th>출처</th><th>작업 ID</th><th>마지막 상태</th><th>마지막 관측</th><th>스풀</th><th>결과 메모</th></tr>%s</table>" % rows
+            for j in groups.get(selected, []))
+        return ("<section class='wide'><h2>작업 기록 목록</h2>%s%s</section>" % (
+            "<nav class='month-tabs' aria-label='작업 월 선택'>%s</nav>" % tabs if tabs else "",
+            "<h3>%s</h3><table><tr><th>작업 시각(KST)</th><th>작업 키</th><th>출처</th><th>작업 ID</th><th>마지막 상태</th><th>마지막 관측</th><th>스풀</th><th>결과 메모</th></tr>%s</table>"
+            "<p class='note'>작업 시각은 저장된 시작 관측, 없으면 마지막 관측 기준입니다(Asia/Seoul).</p>" % (e(month_label(selected)), rows)
             if rows else "<p class='note'>기록 없음</p>"))
 
     def _live_empty(self):
@@ -932,7 +994,7 @@ class App:
                                                              "last_dried_on", "storage", "remaining_g", "remaining_source", "note")})
             view, message = "materials", "스풀을 등록했습니다."
         elif path == "/maintenance":
-            self.store.add_maintenance(**{k: form.get(k) for k in ("part", "kind", "performed_on", "hours_at", "hours_source",
+            self.store.add_maintenance(**{k: form.get(k) for k in ("part", "kind", "performed_on", "performed_time", "hours_at", "hours_source",
                                                                    "note", "related_incident_id")})
             view, message = "maintenance", "정비 기록을 저장했습니다."
         elif path == "/hours":
@@ -1053,7 +1115,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/":
                 self._send(HTTPStatus.OK, self.app.render(scenario, auto, query.get("msg"),
                                                           "warn" if query.get("msg_level") == "warn" else "ok",
-                                                          view=query.get("view", "dashboard")))
+                                                          view=query.get("view", "dashboard"), month=query.get("month")))
             elif url.path == "/assets/printowl.svg":
                 self._send(HTTPStatus.OK, BRAND_ASSET.read_bytes(), "image/svg+xml",
                            {"Cross-Origin-Resource-Policy": "same-origin", "X-Content-Type-Options": "nosniff"})
@@ -1095,7 +1157,7 @@ class Handler(BaseHTTPRequestHandler):
                         for name, meta in CATALOGUE.items()]
                 self._send(HTTPStatus.OK, json.dumps(body, ensure_ascii=False, indent=2), "application/json; charset=utf-8")
             elif url.path == "/healthz":
-                self._send(HTTPStatus.OK, json.dumps({"ok": True, "real_device": False,
+                self._send(HTTPStatus.OK, json.dumps({"ok": True, "release": __version__, "real_device": False,
                                                       "lan_link": self.app.link_snapshot()["state"]}),
                            "application/json; charset=utf-8")
             else:
@@ -1151,7 +1213,9 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
     from guardian.p1s_camera import CameraLink
 
     store = Store(db_path)
-    link = camera = server = setup = remote = remote_thread = app = None
+    link = camera = server = setup = remote = remote_thread = app = push_thread = None
+    native_push = None
+    push_stopping = Event()
     try:
         link = LiveLink(lan_config, secret, store) if lan_config is not None else None
         if camera_enabled and link:
@@ -1161,9 +1225,24 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
         app = server.RequestHandlerClass.app
         if remote_config:
             from guardian.remote_read import make_remote_server
+            from guardian.push_monitor import watch_push
+            from guardian.native_push import NativePush
+
+            if str(db_path) != ":memory:":
+                try:
+                    database = Path(db_path).resolve()
+                    native_push = NativePush.from_config(database.with_suffix(".apns.json"), database.with_suffix(".apns"))
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    if on_notice:
+                        on_notice("잠금 화면 알림을 시작할 수 없습니다. 서버의 APNs 설정을 확인해 주세요.")
+                    else:
+                        print("잠금 화면 알림을 시작할 수 없습니다.", flush=True)
 
             try:
                 remote = make_remote_server(snapshot=app.remote_snapshot, frame=app.remote_frame, views=app.remote_view,
+                                            register_spool=app.store.register_remote_spool,
+                                            mark_vision_normal=app.mark_vision_normal,
+                                            native_push=native_push,
                                             **remote_config)
             except (OSError, ValueError) as error:
                 if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
@@ -1177,6 +1256,10 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
             if remote:
                 remote_thread = Thread(target=remote.serve_forever, daemon=True, name="printowl-remote-monitor")
                 remote_thread.start()
+                if native_push is not None:
+                    push_thread = Thread(target=watch_push, args=(native_push, app.remote_snapshot, push_stopping),
+                                         daemon=True, name="printowl-apns")
+                    push_thread.start()
         if setup:
             setup.start_saved()
         address = "http://%s:%d/" % (host, server.server_address[1])
@@ -1200,11 +1283,16 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
     except KeyboardInterrupt:
         pass
     finally:
+        push_stopping.set()
+        if push_thread:
+            push_thread.join(timeout=8)
         if remote_thread:
             remote.shutdown()
             remote_thread.join()
         if remote:
             remote.server_close()
+        if native_push:
+            native_push.close()
         if app:
             app.auto_vision.stop()
         if setup:

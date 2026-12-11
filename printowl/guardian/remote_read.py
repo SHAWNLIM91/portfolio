@@ -1,23 +1,36 @@
-"""Owner-only print monitoring over HTTPS Tailscale Serve."""
+"""Owner-only print monitoring and records over HTTPS Tailscale Serve."""
 
 from __future__ import annotations
 
 import base64
+from datetime import date
 import hashlib
 import json
 import math
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from guardian import __version__
+from guardian.job_months import valid_month
 from guardian.mobile_live import FRAME_ID, MEASUREMENTS
 from guardian.p1s_camera import MAX_JPEG_BYTES
+from guardian.native_push import RegistrationLimitError, TestRateLimitError
+from guardian.store import SPOOL_FIELDS, SpoolRequestConflict
 
 
 DEFAULT_PORT = 8770
+_APNS_STATUS_PATH = "/api/v1/apns/status"
+_APNS_REGISTER_PATH = "/api/v1/apns/register"
+_APNS_UNREGISTER_PATH = "/api/v1/apns/unregister"
+_APNS_TEST_PATH = "/api/v1/apns/test"
+_APNS_WRITES = {_APNS_REGISTER_PATH, _APNS_UNREGISTER_PATH, _APNS_TEST_PATH}
+_REMOTE_CAPABILITIES = ("job_months", "spool_registration", "part_maintenance", "active_filament",
+                        "vision_review", "native_push")
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOSTNAME = re.compile(rf"{_DNS_LABEL}\.{_DNS_LABEL}\.ts\.net(?::8443)?")
 _FRAME_QUERY = re.compile(r"/api/v1/frame\.jpg\?frame=([0-9a-f]{64})")
 _VIEW_PATH = re.compile(r"/api/v1/views/(dashboard|preflight|jobs|materials|maintenance)")
+_JOB_QUERY = re.compile(r"/api/v1/views/jobs(?:\?month=(undated|[0-9]{4}-(?:0[1-9]|1[0-2]))(?:&page=([1-9][0-9]{0,4}))?|\?page=([1-9][0-9]{0,4}))")
 _VIEW_TONES = ("ok", "warn", "bad", "neutral")
 _VIEW_CARD_LIMIT = 30
 _VIEW_ROW_LIMIT = 30
@@ -26,6 +39,12 @@ _VIEW_LABEL_LENGTH = 120
 _PRINT_TEXT = ("source", "scenario", "job_name", "job_state", "status_received_at", "connection_state")
 _CAMERA_TEXT = ("state", "status_label", "received_at")
 _VISION_ALERT_TEXT = ("id", "title", "detail", "received_at")
+_SPOOL_PATH = "/api/v1/spools"
+_VISION_NORMAL_PATH = "/api/v1/vision/normal"
+_WRITE_LIMIT = 16 * 1024
+_JSON_CONTENT = re.compile(r"application/json(?:\s*;\s*charset=utf-8)?", re.IGNORECASE)
+_SPOOL_REQUEST_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_VISION_INCIDENT_ID = re.compile(r"vision-loose-[0-9a-f]{24}")
 
 
 def _mapping(value):
@@ -42,8 +61,64 @@ def _number(value):
     return None
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _spool_request(data):
+    if set(data) != {"request_id", "fields"}:
+        raise ValueError("invalid registration request")
+    request_id, fields = data["request_id"], data["fields"]
+    if (not isinstance(request_id, str) or not _SPOOL_REQUEST_ID.fullmatch(request_id)
+            or not isinstance(fields, dict) or fields.keys() - set(SPOOL_FIELDS)):
+        raise ValueError("invalid registration request")
+    values = {}
+    for key, raw in fields.items():
+        if raw is None:
+            continue
+        if key == "remaining_g":
+            if type(raw) not in (int, float):
+                raise ValueError("invalid spool weight")
+            amount = float(raw)
+            if not math.isfinite(amount) or amount < 0:
+                raise ValueError("invalid spool weight")
+            values[key] = amount or 0.0
+            continue
+        if not isinstance(raw, str):
+            raise ValueError("invalid spool field")
+        value = raw.strip()
+        if not value:
+            continue
+        if _text(value, 600 if key == "note" else _VIEW_LABEL_LENGTH) is None:
+            raise ValueError("invalid spool field")
+        if key in {"opened_on", "last_dried_on"} and date.fromisoformat(value).isoformat() != value:
+            raise ValueError("invalid spool date")
+        values[key] = value
+    if "remaining_g" not in values:
+        values.pop("remaining_source", None)
+    if not values:
+        raise ValueError("no spool fields supplied")
+    return request_id, values
+
+
 def _texts(source, fields):
     return {key: _text(source.get(key)) for key in fields}
+
+
+def _project_filament(filament):
+    data = _mapping(filament)
+    source = data.get("source")
+    if source not in ("ams", "external", "none"):
+        return None
+    color = data.get("color_hex")
+    return {"source": source, **_texts(data, ("material", "profile_id", "received_at")),
+            "ams_unit": _number(data.get("ams_unit")), "ams_slot": _number(data.get("ams_slot")),
+            "color_hex": color if isinstance(color, str) and re.fullmatch(r"[0-9a-fA-F]{6}", color) else None}
 
 
 def _project_snapshot(envelope):
@@ -58,15 +133,28 @@ def _project_snapshot(envelope):
     frame_id = _text(camera.get("frame_id"))
     camera_fresh = camera.get("fresh") is True and frame_id is not None and FRAME_ID.fullmatch(frame_id) is not None
     view["camera"] = dict(_texts(camera, _CAMERA_TEXT), fresh=camera_fresh, frame_id=frame_id if camera_fresh else None)
+    if "filament" in current:
+        view["filament"] = _project_filament(current.get("filament"))
+    settings = _mapping(current.get("print_settings"))
+    if "print_settings" in current:
+        view["print_settings"] = ({"source": "p1s-report", **{key: _number(settings.get(key)) for key in
+                                   ("nozzle_target_c", "bed_target_c", "speed_pct", "speed_mode")}}
+                                  if settings.get("source") == "p1s-report" else None)
 
     vision = _mapping(envelope.get("vision"))
     alert = _mapping(vision.get("alert"))
+    alert_view = _texts(alert, _VISION_ALERT_TEXT) if alert else None
+    if alert_view and isinstance(alert.get("reviewed_normal"), bool):
+        reminder = alert.get("reminder_number")
+        alert_view.update(reviewed_normal=alert["reviewed_normal"],
+                          reminder_number=reminder if type(reminder) is int and 1 <= reminder <= 6 else None,
+                          pause_ready=alert.get("pause_ready") is True)
     return {
         "version": 1,
         "print": view,
         "vision": {
             "state": _text(vision.get("state")),
-            "alert": _texts(alert, _VISION_ALERT_TEXT) if alert else None,
+            "alert": alert_view,
             "observation": _text(vision.get("observation")),
             "received_at": _text(vision.get("received_at")),
         },
@@ -114,10 +202,18 @@ def _project_view(envelope, section):
         card = _project_view_card(source_card)
         if card is not None:
             cards.append(card)
-    return {"version": 1, "section": section, "cards": cards}
+    result = {"version": 1, "section": section, "cards": cards}
+    if section == "jobs" and isinstance(data.get("months"), list):
+        result["months"] = [entry["token"] for entry in data["months"][:600]
+                            if isinstance(entry, dict) and valid_month(entry.get("token"))]
+        result["selected_month"] = data["month"] if valid_month(data.get("month")) else None
+        result["page"] = _number(data.get("page"))
+        result["page_count"] = _number(data.get("page_count"))
+    return result
 
 
-def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, views=None):
+def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, views=None, register_spool=None,
+                       mark_vision_normal=None, native_push=None):
     """Bind to localhost. Serve authenticates the viewer and replaces identity headers."""
     if (not isinstance(owner, str) or not 1 <= len(owner) <= 254
             or not owner.isascii() or not owner.isprintable() or " " in owner or "," in owner):
@@ -125,6 +221,10 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
     if not isinstance(hostname, str) or _HOSTNAME.fullmatch(hostname) is None:
         raise ValueError("the Tailscale Serve DNS name or its :8443 authority is required")
     origin = f"https://{hostname}"
+    write_paths = {path for path, callback in ((_SPOOL_PATH, register_spool),
+                                                (_VISION_NORMAL_PATH, mark_vision_normal)) if callback is not None}
+    if native_push is not None:
+        write_paths |= _APNS_WRITES
 
     class RemoteHandler(BaseHTTPRequestHandler):
         timeout = 10
@@ -153,7 +253,7 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy", _CSP)
             if status == 405:
-                self.send_header("Allow", "GET")
+                self.send_header("Allow", "POST" if self.requestline.split()[1] in write_paths else "GET")
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -189,12 +289,24 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             if self.path == "/api/v1/print":
                 self._send_json(lambda: _project_snapshot(snapshot()))
                 return
+            raw_path = self.requestline.split()[1]
+            if raw_path == "/api/v1/version":
+                self._send_json(lambda: {"version": __version__, "capabilities": _REMOTE_CAPABILITIES})
+                return
+            if raw_path == _APNS_STATUS_PATH:
+                self._send_json(lambda: {"configured": native_push is not None})
+                return
             match = _FRAME_QUERY.fullmatch(self.path)
             if match:
                 self._get_frame(match.group(1))
                 return
             # BaseHTTPRequestHandler normalizes leading slashes in self.path.
-            match = _VIEW_PATH.fullmatch(self.requestline.split()[1])
+            job_query = _JOB_QUERY.fullmatch(raw_path)
+            if views is not None and job_query:
+                month, month_page, page = job_query.groups()
+                self._send_json(lambda: _project_view(views("jobs", month=month, page=int(month_page or page or 1)), "jobs"))
+                return
+            match = _VIEW_PATH.fullmatch(raw_path)
             if views is not None and match:
                 section = match.group(1)
                 self._send_json(lambda: _project_view(views(section), section))
@@ -204,7 +316,120 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
         def _deny_method(self):
             self._reply(405 if self._allowed() else 403)
 
-        do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_CONNECT = do_TRACE = _deny_method
+        def _write_json(self):
+            content_type = self.headers.get_all("Content-Type", [])
+            lengths = self.headers.get_all("Content-Length", [])
+            if (len(content_type) != 1 or _JSON_CONTENT.fullmatch(content_type[0]) is None
+                    or self.headers.get_all("Content-Encoding") is not None):
+                self._reply(415)
+                return None
+            if (len(lengths) != 1 or re.fullmatch(r"[0-9]{1,5}", lengths[0]) is None
+                    or self.headers.get_all("Transfer-Encoding") is not None):
+                self._reply(400)
+                return None
+            length = int(lengths[0])
+            if length > _WRITE_LIMIT:
+                self._reply(413)
+                return None
+            try:
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError("incomplete request")
+                data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_json_object)
+                if not isinstance(data, dict):
+                    raise ValueError("expected object")
+            except (OSError, ValueError, RecursionError):
+                self._reply(400)
+                return None
+            return data
+
+        def do_POST(self):
+            if not self._allowed():
+                self._reply(403)
+                return
+            path = self.requestline.split()[1]
+            if path not in write_paths:
+                self._reply(405)
+                return
+            if self.headers.get_all("Origin") != [origin]:
+                self._reply(403)
+                return
+            data = self._write_json()
+            if data is None:
+                return
+            if path == _SPOOL_PATH:
+                self._register_spool(data)
+            elif path == _VISION_NORMAL_PATH:
+                self._mark_vision_normal(data)
+            else:
+                self._apns_action(path, data)
+
+        def _apns_action(self, path, data):
+            allowed = {"registration_id", "device_token"} if path == _APNS_REGISTER_PATH else {"registration_id"}
+            if set(data) != allowed:
+                self._reply(400)
+                return
+            device = data["registration_id"]
+            try:
+                if path == _APNS_REGISTER_PATH:
+                    native_push.register(device, data["device_token"])
+                elif path == _APNS_UNREGISTER_PATH:
+                    native_push.unregister(device)
+                elif native_push.test(device, delay=7) is not True:
+                    self._reply(502)
+                    return
+            except ValueError:
+                self._reply(400)
+                return
+            except RegistrationLimitError:
+                self._reply(409)
+                return
+            except LookupError:
+                self._reply(404)
+                return
+            except TestRateLimitError:
+                self._reply(429)
+                return
+            except Exception:
+                self._reply(503)
+                return
+            self._send_json(lambda: {"accepted": True})
+
+        def _register_spool(self, data):
+            try:
+                request_id, values = _spool_request(data)
+            except (ValueError, OverflowError):
+                self._reply(400)
+                return
+            try:
+                spool_id = register_spool(request_id, values)
+                if type(spool_id) is not int or spool_id <= 0:
+                    raise ValueError("invalid registration result")
+            except SpoolRequestConflict:
+                self._reply(409)
+                return
+            except Exception:
+                self._reply(503)
+                return
+            self._send_json(lambda: {"spool_id": spool_id})
+
+        def _mark_vision_normal(self, data):
+            incident_id = data.get("incident_id")
+            if (set(data) != {"incident_id"} or not isinstance(incident_id, str)
+                    or _VISION_INCIDENT_ID.fullmatch(incident_id) is None):
+                self._reply(400)
+                return
+            try:
+                accepted = mark_vision_normal(incident_id)
+            except Exception:
+                self._reply(503)
+                return
+            if accepted is not True:
+                self._reply(409)
+                return
+            self._send_json(lambda: {"accepted": True})
+
+        do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_CONNECT = do_TRACE = _deny_method
 
     return ThreadingHTTPServer(("127.0.0.1", port), RemoteHandler)
 
@@ -227,6 +452,13 @@ img { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; display: block; ba
 img[hidden] { display: none; }
 #vision p { margin-top: .4rem; }
 #vision.alert { border-color: #be96ff; background: #322440; }
+#weather-status, #weather-notes { color: #cdcbd2; margin-top: .4rem; }
+#weather-status[data-tone="ok"] { color: #caa8ff; }
+#weather-status[data-tone="warn"], #weather-status[data-tone="bad"] { color: #ffc789; }
+#weather-readings { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .25rem 1rem; margin: .65rem 0 0; }
+#weather-readings dt { color: #cdcbd2; }
+#weather-readings dd { margin: 0; overflow-wrap: anywhere; }
+#weather-readings:empty, #weather-notes:empty { display: none; }
 """
 
 _SCRIPT = """
@@ -292,11 +524,12 @@ function renderStatus(print) {
 
 function renderVision(vision) {
   const alert = vision.alert;
-  byID('vision').classList.toggle('alert', Boolean(alert));
-  byID('vision-title').textContent = alert?.title || '자동 비전 감시';
+  const reviewedNormal = alert?.reviewed_normal === true;
+  byID('vision').classList.toggle('alert', Boolean(alert) && !reviewedNormal);
+  byID('vision-title').textContent = reviewedNormal ? '사용자가 정상으로 확인함' : alert?.title || '자동 비전 감시';
   const states = { monitoring: '카메라 프레임 감시 중', waiting: '감시할 출력 대기 중', analyzing: '프레임 판독 중',
     unavailable: '비전 감시 연결 확인 필요', disabled: '자동 감시 꺼짐' };
-  byID('vision-detail').textContent = alert?.detail || (vision.observation ? `모델 소견 · ${vision.observation}` :
+  byID('vision-detail').textContent = reviewedNormal ? '이 경고의 반복 알림을 종료했습니다.' : alert?.detail || (vision.observation ? `모델 소견 · ${vision.observation}` :
     states[vision.state] || '감시 상태 확인 중');
 }
 
@@ -365,7 +598,40 @@ async function poll() {
   }
 }
 
+function weatherElement(tag, value) {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  return element;
+}
+
+async function pollWeather() {
+  const status = byID('weather-status');
+  const readings = byID('weather-readings');
+  const notes = byID('weather-notes');
+  try {
+    const response = await fetch('/api/v1/views/preflight',
+      { cache: 'no-store', signal: AbortSignal.timeout(6000) });
+    if (!response.ok) throw new Error('weather unavailable');
+    const data = await response.json();
+    const card = data.cards.find(item => item.title === byID('weather-title').textContent);
+    if (!card) throw new Error('weather card unavailable');
+    status.textContent = card.status || '외기 정보 확인 중';
+    status.dataset.tone = card.tone || 'neutral';
+    readings.replaceChildren(...card.rows.flatMap(row =>
+      [weatherElement('dt', row.label), weatherElement('dd', row.value)]));
+    notes.replaceChildren(...card.notes.map(note => weatherElement('p', note)));
+  } catch {
+    status.textContent = '외기 정보 조회 불가';
+    status.dataset.tone = 'bad';
+    readings.replaceChildren();
+    notes.replaceChildren();
+  } finally {
+    setTimeout(pollWeather, 60000);
+  }
+}
+
 poll();
+pollWeather();
 """
 
 _PAGE = f"""<!doctype html>
@@ -382,6 +648,7 @@ _PAGE = f"""<!doctype html>
     <progress id="progress" aria-label="출력 진행률" max="100"></progress><p id="status">상태 확인 중</p>
   </section>
   <section id="camera"><h2>P1S 카메라</h2><img id="frame" alt="P1S 카메라의 최신 프레임" hidden><p id="camera-status">카메라 확인 중</p></section>
+  <section aria-labelledby="weather-title"><h2 id="weather-title">설치 지역 외기</h2><p id="weather-status" role="status">외기 정보 확인 중</p><dl id="weather-readings"></dl><div id="weather-notes"></div></section>
 </main>
 <script>{_SCRIPT}</script>
 </html>

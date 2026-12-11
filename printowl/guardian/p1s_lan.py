@@ -51,8 +51,11 @@ JOB_SCOPED_FIELDS = ("mc_percent", "layer_num", "total_layer_num", "mc_remaining
 TRACKED_FIELDS = (
     "gcode_state", "mc_percent", "layer_num", "total_layer_num", "mc_remaining_time",
     "nozzle_temper", "nozzle_target_temper", "bed_temper", "bed_target_temper",
-    "wifi_signal", "print_error", "sdcard", "job_id", "task_id", "subtask_id", "subtask_name",
+    "wifi_signal", "print_error", "sdcard", "job_id", "task_id", "subtask_id", "subtask_name", "spd_lvl", "spd_mag",
 )
+SPEED_FIELDS = frozenset({"spd_lvl", "spd_mag"})
+EXTERNAL_TRAY = 254
+NO_LOADED_TRAY = 255
 
 
 # ---------------------------------------------------------------------------
@@ -529,6 +532,42 @@ def _ident(value):
     return _text(value, limit=64)
 
 
+def _tray_id(value):
+    if type(value) is int and 0 <= value <= NO_LOADED_TRAY:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
+        number = int(value)
+        if number <= NO_LOADED_TRAY:
+            return number
+    return None
+
+
+def _tray_metadata(tray):
+    """Only product metadata reported for this tray. Never keep RFID/UUID or calibration values."""
+    material = tray.get("tray_type")
+    material = material.strip() if isinstance(material, str) else ""
+    profile_id = tray.get("tray_info_idx")
+    color = tray.get("tray_color")
+    material = material if material != "0" and re.fullmatch(r"[A-Za-z0-9 +_.-]{1,40}", material) else None
+    profile_id = _ident(profile_id) if isinstance(profile_id, str) else None
+    if not isinstance(profile_id, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,39}", profile_id):
+        profile_id = None
+    if isinstance(color, str) and re.fullmatch(r"[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", color) and color[6:] != "00":
+        color = color[:6].upper()
+    else:
+        color = None
+    observed = {"material": material, "profile_id": profile_id, "color_hex": color}
+    return {key: observed[key] for key, field in (
+        ("material", "tray_type"), ("profile_id", "tray_info_idx"), ("color_hex", "tray_color"),
+    ) if field in tray}
+
+
+def _ams_presence(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{1,16}", value):
+        return int(value, 16)
+    return None
+
+
 # Every tracked report field and the validator that accepts it. A field whose value fails
 # validation is dropped from that report; it never reaches the evaluator or the display.
 FIELD_VALIDATORS = {
@@ -548,6 +587,8 @@ FIELD_VALIDATORS = {
     "subtask_id": _ident,
     "job_id": _ident,
     "subtask_name": _text,
+    "spd_lvl": _ranged(1, 4, integer=True),
+    "spd_mag": _ranged(1, 300, integer=True),
 }
 assert set(FIELD_VALIDATORS) == set(TRACKED_FIELDS)
 
@@ -572,29 +613,96 @@ class ReportState:
         self.run_started_at = None
         self.last_raw_state = None
         self.rejected_fields = 0
+        self.filament_trays = {}
+        self.active_tray = None
+        self.active_tray_at = None
+        self.print_settings_since = None
+
+    def _update_tray(self, index, tray):
+        change = _tray_metadata(tray)
+        previous = self.filament_trays.get(index, {})
+        if any(key in change and (change[key] is None or change[key] != previous.get(key))
+               for key in ("material", "profile_id")):
+            previous = {}  # Do not carry the previous spool's colour across a change of identity.
+        self.filament_trays[index] = {**previous, **change}
+
+    def _update_filament(self, report, stamp):
+        ams = report.get("ams")
+        if isinstance(ams, dict):
+            if "tray_now" in ams:
+                self.active_tray = _tray_id(ams["tray_now"])
+                self.active_tray_at = stamp
+            units = ams.get("ams")
+            if isinstance(units, list):
+                for unit in units:
+                    unit_id = _tray_id(unit.get("id")) if isinstance(unit, dict) else None
+                    if unit_id is None or unit_id > 3 or not isinstance(unit.get("tray"), list):
+                        continue
+                    if not unit["tray"]:
+                        for slot in range(4):
+                            self.filament_trays.pop(4 * unit_id + slot, None)
+                    for tray in unit["tray"]:
+                        slot = _tray_id(tray.get("id")) if isinstance(tray, dict) else None
+                        if slot is not None and slot <= 3:
+                            self._update_tray(4 * unit_id + slot, tray)
+            trays_present = _ams_presence(ams.get("tray_exist_bits"))
+            units_present = _ams_presence(ams.get("ams_exist_bits"))
+            for index in range(16):
+                if (units == [] or (trays_present is not None and not trays_present & (1 << index))
+                        or (units_present is not None and not units_present & (1 << (index // 4)))):
+                    self.filament_trays.pop(index, None)
+        if "vt_tray" in report:
+            tray = report["vt_tray"]
+            if isinstance(tray, list):
+                tray = next((item for item in tray if isinstance(item, dict) and _tray_id(item.get("id")) == EXTERNAL_TRAY), None)
+            if isinstance(tray, dict) and ("id" not in tray or _tray_id(tray["id"]) == EXTERNAL_TRAY):
+                self._update_tray(EXTERNAL_TRAY, tray)
+            else:
+                self.filament_trays.pop(EXTERNAL_TRAY, None)
+
+    def _filament(self):
+        tray = self.active_tray
+        if tray is None:
+            return None
+        if 0 <= tray < 16:
+            source, unit, slot = "ams", tray // 4 + 1, tray % 4 + 1
+        elif tray == EXTERNAL_TRAY:
+            source, unit, slot = "external", None, None
+        elif tray == NO_LOADED_TRAY:
+            source, unit, slot = "none", None, None
+        else:
+            return None  # Do not infer a tray from another AMS generation's encoding.
+        return {"source": source, "ams_unit": unit, "ams_slot": slot,
+                "material": None, "color_hex": None, "profile_id": None,
+                **self.filament_trays.get(tray, {}), "received_at": self.active_tray_at}
 
     def apply(self, report, received_at):
         """Merge one decoded report.
 
-        Returns True only if the report carried at least one known field with a
-        valid value. ``print: {}``, unknown keys only, or only invalid values
-        return False and change nothing (no new observation time).
+        Returns True if a recognized device status field produced a new observation.
+        Tray or speed reports alone update display data without advancing the job heartbeat.
         """
         block = report.get("print") if isinstance(report, dict) else None
         if not isinstance(block, dict):
             return False
+        is_status_report = block.get("command") in (None, "push_status")
         incoming = {}
         for key, validator in FIELD_VALIDATORS.items():
-            if key in block:
+            if key in block and (is_status_report or key not in SPEED_FIELDS):
                 value = validator(block[key])
                 if value is INVALID:
                     self.rejected_fields += 1
                 else:
                     incoming[key] = value
-        if not incoming:
+        stamp = received_at.isoformat()
+        if not incoming.keys() - SPEED_FIELDS:
+            if is_status_report:
+                self._update_filament(block, stamp)
+            for key, value in incoming.items():
+                self.fields[key] = value
+                self.updated_at[key] = stamp
             return False
 
-        stamp = received_at.isoformat()
         # Job boundary: a device job identifier that was known changes (or is cleared).
         boundary = any(key in incoming and self.fields.get(key) is not None and incoming[key] != self.fields[key]
                        for key in ID_FIELDS)
@@ -630,6 +738,15 @@ class ReportState:
                 if key not in incoming:
                     self.fields.pop(key, None)
                     self.updated_at.pop(key, None)
+        if boundary or new_run or self.print_settings_since is None:
+            self.print_settings_since = stamp
+            self.active_tray = None
+            self.active_tray_at = None
+            for key in SPEED_FIELDS - incoming.keys():
+                self.fields.pop(key, None)
+                self.updated_at.pop(key, None)
+        if is_status_report:
+            self._update_filament(block, stamp)
         for key, value in incoming.items():
             self.fields[key] = value
             self.updated_at[key] = stamp
@@ -674,6 +791,8 @@ class ReportState:
             "total_layers": entry("total_layer_num"), "remaining_min": entry("mc_remaining_time"),
             "nozzle_c": entry("nozzle_temper"), "nozzle_target_c": entry("nozzle_target_temper"),
             "bed_c": entry("bed_temper"), "bed_target_c": entry("bed_target_temper"),
+            "speed_mode": entry("spd_lvl"), "speed_pct": entry("spd_mag"),
+            "print_settings_since": self.print_settings_since, "filament": self._filament(),
             "wifi_rssi_dbm": entry("wifi_signal"), "sdcard": entry("sdcard"), "print_error": entry("print_error"),
             "file": entry("subtask_name"),
             "job_id": self.job_id,
