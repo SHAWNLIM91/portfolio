@@ -8,6 +8,15 @@
 
 *공개 시연에는 합성 입력과 부엉이 아이콘을 사용했습니다. 원격 대시보드와 iPhone 시뮬레이터의 화면입니다.*
 
+## 개발 과정과 배포 파일
+
+| 버전 | 개발 기록 | 다운로드 |
+| --- | --- | --- |
+| **0.3.0** | [필라멘트 잔량 자동 차감과 정비 알림, 실사진 26장 검증](../docs/releases/0.3.0.md) | [0.3.0 릴리스](https://github.com/SHAWNLIM91/portfolio/releases/tag/printowl-v0.3.0) |
+| **0.2.2** | [AI Agent 개별 프로젝트 제출문 · 문제 정의부터 구현과 검증까지](../docs/releases/0.2.2.md) | [0.2.2 릴리스](https://github.com/SHAWNLIM91/portfolio/releases/tag/printowl-v0.2.2) |
+
+[첫 공개부터 버전별 변경 이력 보기](../CHANGELOG.md) · [전체 릴리스](https://github.com/SHAWNLIM91/portfolio/releases)
+
 ## 왜 집에 서버를 두었나
 
 처음에는 작업용 노트북이 프린터에 직접 연결됐습니다. 노트북을 들고 외출하자 집에 남은 P1S에서 새 데이터를 받을 기기가 사라졌습니다. 그래서 인텔 맥북에 Boot Camp로 Windows를 설치하고 **집에 남는 수집 서버**로 사용했습니다. 외출할 때는 클라이언트만 들고 갑니다.
@@ -93,7 +102,7 @@ python3 -B -m unittest discover -s tests
 2. [Mac 앱과 iPhone 연결](../docs/ALWAYS_ON.md#clients)에서 같은 서버 주소를 저장하고 셀룰러로 검사합니다.
 3. [로컬 Vision과 ntfy](../docs/ALWAYS_ON.md#alerts)를 선택해서 구성합니다. 제3자 서비스의 동작과 전송 데이터는 [원격 연결 안내](../docs/REMOTE_ACCESS.md)에 정리했습니다.
 
-이 저장소는 **소스와 빌드 도구**를 제공합니다. App Store 앱, 공증된 Mac 설치 파일, 본인 계정 설정은 포함하지 않습니다.
+[0.3.0의 배포 파일](https://github.com/SHAWNLIM91/portfolio/releases/tag/printowl-v0.3.0)에서 Windows x64 첫 설치는 **windows-x64-install.zip**으로 끝나는 파일을, 기존 서버 갱신은 **windows-update.zip**으로 끝나는 파일을 받으세요. Ubuntu 묶음과 Python wheel도 제공합니다. Mac과 iPhone은 [빌드 안내](../docs/ALWAYS_ON.md#clients)를 따르세요. 공증된 DMG, iPhone 개인 서명과 장비 설정은 포함하지 않습니다.
 
 ## English
 

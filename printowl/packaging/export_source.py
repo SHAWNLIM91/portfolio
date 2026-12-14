@@ -14,6 +14,9 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_FILES = (
     ".gitignore",
+    "CHANGELOG.md",
+    "docs/releases/0.2.2.md",
+    "docs/releases/0.3.0.md",
     "pyproject.toml",
     "print_guardian.py",
     "assets/printowl-icon.svg",
