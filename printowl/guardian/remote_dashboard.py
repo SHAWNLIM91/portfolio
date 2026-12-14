@@ -5,6 +5,7 @@ import hashlib
 from html import escape
 from importlib.resources import files
 
+from guardian import supply_panel
 from guardian.store import MAINTENANCE_FIELDS, MAINTENANCE_KINDS, MAINTENANCE_PARTS
 
 
@@ -23,7 +24,7 @@ _PART_CHOICES = "".join(f'<option value="{escape(value)}"></option>' for value i
 _KIND_CHOICES = "".join(f'<option>{escape(value)}</option>' for value in MAINTENANCE_KINDS)
 
 
-_STYLE = """
+_STYLE = supply_panel.STYLE + """
 :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; color: #f6f4fa; --muted: #c2bfc9; --accent: #d4afff; --border: #4b4951; --panel: #2e2e31; }
 * { box-sizing: border-box; }
 body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at top, #313136, #1e1e20 78%); }
@@ -101,7 +102,7 @@ progress { width: 100%; height: .65rem; display: block; margin: .2rem 0 .65rem; 
 }
 """
 
-_SCRIPT = """
+_SCRIPT = supply_panel.SCRIPT + """
 const byID = id => document.getElementById(id);
 const progress = byID('progress');
 const links = Array.from(document.querySelectorAll('nav a'));
@@ -393,6 +394,7 @@ async function renderCamera(camera) {
 async function poll() {
   try {
     const data = await json('/api/v1/print');
+    byID('network-hint').hidden = true;
     byID('connection').textContent = '원격 연결됨';
     byID('connection').dataset.tone = 'ok';
     renderStatus(data.print);
@@ -404,7 +406,13 @@ async function poll() {
         showPendingFrame();
       }
     }
-  } catch {
+  } catch (error) {
+    const hint = byID('network-hint');
+    hint.hidden = false;
+    hint.textContent = ([401,403].includes(error.status)
+      ? '접근 권한을 확인하세요. Tailscale에서 서버 소유자 계정으로 연결하세요.'
+      : error.status ? '집 서버의 printowl 실행 상태와 접속 주소를 확인하세요.'
+      : 'Mac의 인터넷과 Tailscale 연결을 켜고 집 서버가 온라인인지 확인하세요.') + ' 자동으로 재연결합니다.';
     releaseFrame();
     byID('connection').textContent = '원격 연결 끊김';
     byID('connection').dataset.tone = 'warn';
@@ -467,6 +475,7 @@ async function loadSection() {
   const serial = ++loadNumber;
   const target = section;
   const notice = byID('view-status');
+  byID('supply-panel').replaceChildren();
   notice.textContent = '불러오는 중…';
   try {
     const query = target === 'jobs' && selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}&page=${selectedPage}` : '';
@@ -483,6 +492,21 @@ async function loadSection() {
     const records = new Map((data.maintenance_records || []).map(record => [record.id, record]));
     byID('cards').replaceChildren(...data.cards.map(card => renderCard(card, records)));
     notice.textContent = data.cards.length ? '' : '표시할 데이터가 없습니다.';
+    if (target === 'materials' || target === 'maintenance') {
+      try {
+        const detail = await json('/api/v1/supplies/' + target);
+        if (serial !== loadNumber || target !== section) return;
+        renderSupplies(byID('supply-panel'), detail, target, async values => {
+          await json('/api/v1/supplies', values);
+          if (section === target && serial === loadNumber) {
+            await loadSection();
+            if (section === target && !notice.textContent) notice.textContent = '저장했습니다.';
+          }
+        });
+      } catch {
+        if (serial === loadNumber && target === section) notice.textContent = '추가 정보를 불러오지 못했습니다. 서버 버전과 연결을 확인하세요.';
+      }
+    }
   } catch {
     if (serial === loadNumber && target === section) notice.textContent = '조회하지 못했습니다. 새로고침으로 다시 시도하세요.';
   }
@@ -697,6 +721,7 @@ _PAGE = f"""<!doctype html>
 </aside>
 <main>
   <header><h1 id="section-title">출력</h1><select id="printer-picker" aria-label="프린터 선택" hidden></select><p id="connection" class="status card-state" role="status">연결 확인 중</p></header>
+  <p id="network-hint" role="alert" hidden></p>
   <div id="print-panel" class="print-grid">
     <section id="camera"><h2>P1S 카메라</h2><img id="frame" alt="P1S 카메라의 최신 프레임" hidden><p id="camera-status" class="status">카메라 확인 중</p></section>
     <div class="stack">
@@ -706,6 +731,7 @@ _PAGE = f"""<!doctype html>
         <dl class="detail" id="print-details"></dl>
       </section>
       <section id="vision"><h2 id="vision-title">자동 비전 감시</h2><p id="vision-detail" class="status">감시 상태 확인 중</p>
+        <p class="status">비전이 엉킴을 놓칠 수 있습니다. 카메라로도 확인하세요.</p>
         <p id="vision-cycle"></p><p class="status" id="vision-notice"></p>
         <img hidden id="review-photo" alt="경고를 확정한 사진">
         <p hidden class="status" id="review-hint">경고 판독 사진 · 정상 확인 시 이 사진을 다음 로컬 판독의 정상 예시로 저장합니다.</p>
@@ -772,6 +798,7 @@ _PAGE = f"""<!doctype html>
         <button class="primary" type="submit">스풀 저장</button>
       </fieldset></form>
     </details><p id="spool-status" class="status" role="status"></p></section>
+    <div id="supply-panel"></div>
     <div id="cards" class="grid" aria-label="섹션 조회 결과"></div>
   </div>
 </main>

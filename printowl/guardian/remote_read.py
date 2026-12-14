@@ -16,6 +16,7 @@ from guardian.job_months import valid_month
 from guardian.mobile_live import FRAME_ID, MEASUREMENTS
 from guardian.p1s_camera import MAX_JPEG_BYTES
 from guardian.remote_dashboard import _CSP, _PAGE
+from guardian import inventory, supplies
 from guardian.native_push import RegistrationLimitError, TestRateLimitError
 from guardian.store import (
     MAINTENANCE_FIELDS, MAINTENANCE_KINDS, SPOOL_FIELDS, HourBaselineConflict, MaintenanceConflict, RegistrationRequestConflict,
@@ -50,6 +51,7 @@ _VIEW_LABEL_LENGTH = 120
 _PRINT_TEXT = ("source", "scenario", "job_name", "job_state", "status_received_at", "connection_state")
 _CAMERA_TEXT = ("state", "status_label", "received_at")
 _VISION_ALERT_TEXT = ("id", "title", "detail", "received_at")
+_SUPPLY_PATH = "/api/v1/supplies"
 _SPOOL_PATH = "/api/v1/spools"
 _HOURS_PATH = "/api/v1/maintenance/hours"
 _MAINTENANCE_PATH = "/api/v1/maintenance/records"
@@ -356,7 +358,7 @@ def _project_maintenance_record(value):
 
 def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, views=None, register_spool=None,
                        mark_vision_normal=None, native_push=None, ntfy_push=None, save_hours=None,
-                       register_maintenance=None, update_maintenance=None, fleet=None, evidence=None):
+                       register_maintenance=None, update_maintenance=None, fleet=None, evidence=None, supply_store=None):
     """Bind to localhost. Serve authenticates the viewer and replaces identity headers."""
     if (not isinstance(owner, str) or not 1 <= len(owner) <= 254
             or not owner.isascii() or not owner.isprintable() or " " in owner or "," in owner):
@@ -364,7 +366,7 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
     if not isinstance(hostname, str) or _HOSTNAME.fullmatch(hostname) is None:
         raise ValueError("the Tailscale Serve DNS name or its :8443 authority is required")
     origin = f"https://{hostname}"
-    write_paths = {path for path, callback in ((_SPOOL_PATH, register_spool),
+    write_paths = {path for path, callback in ((_SUPPLY_PATH, supply_store), (_SPOOL_PATH, register_spool),
                                                 (_VISION_NORMAL_PATH, mark_vision_normal),
                                                 (_HOURS_PATH, save_hours),
                                                 (_MAINTENANCE_PATH, register_maintenance),
@@ -471,6 +473,10 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             if raw_path == "/":
                 self._reply(200, _PAGE, "text/html; charset=utf-8")
                 return
+            if supply_store is not None and raw_path in (_SUPPLY_PATH + "/materials", _SUPPLY_PATH + "/maintenance"):
+                store = self.target.store if self.target else supply_store
+                self._send_json(lambda: supplies.summary(store, raw_path.split("/")[-1]))
+                return
             if raw_path == "/api/v1/print":
                 self._send_json(lambda: _project_snapshot(self.target.remote_snapshot() if self.target else snapshot()))
                 return
@@ -550,7 +556,18 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             data = self._write_json()
             if data is None:
                 return
-            if path == _SPOOL_PATH:
+            if path == _SUPPLY_PATH:
+                try:
+                    saved = supplies.save(self.target.store if self.target else supply_store, data)
+                except inventory.Changed:
+                    self._reply(409)
+                except (ValueError, TypeError, OverflowError):
+                    self._reply(400)
+                except Exception:
+                    self._reply(503)
+                else:
+                    self._send_json(lambda: saved)
+            elif path == _SPOOL_PATH:
                 self._register_spool(data)
             elif path == _HOURS_PATH:
                 self._save_hours(data)

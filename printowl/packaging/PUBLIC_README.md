@@ -26,7 +26,20 @@
 
 **같은 작업 번호가 두 프린터에서 들어오면 어떻게 될까요?** 추가 프린터마다 [연결과 SQLite 저장소](../guardian/fleet.py)를 분리하고 경고 ID에 기기 구분값을 넣었습니다. 한쪽에서 정상 확인을 눌러도 다른 쪽 경고는 남습니다. [설정과 등록 해제](../docs/ALWAYS_ON.md#multiple) · [동시 수집 시험](../tests/test_fleet.py)
 
+## 출력 전부터 완료까지
+
+| 시점 | printowl 0.3.0에서 확인할 내용 |
+| --- | --- |
+| 출력 전 | 개봉·건조 후 경과일과 보관함 습도, 제품별 자료를 비교합니다. 지역 날씨는 외기 정보로 따로 남깁니다. |
+| 출력 중 | 공급 위치로 스풀을 연결합니다. Mac에서 슬라이스한 3MF의 예상 사용량을 읽거나 iPhone에서 g을 입력해 작업에 저장합니다. |
+| 출력 완료 | 완료 보고를 확인하면 한 번 차감합니다. 재연결로 관측이 끊겼거나 공급이 바뀌면 보류합니다. |
+| 정비 시점 | 부품과 작업별로 직접 정한 주기가 오면 화면에 표시하고 설정된 ntfy로 알립니다. |
+
+[스풀 관리와 정비 알림 사용법](../docs/ALWAYS_ON.md#supplies) · [반복 보고와 동시 수정 시험](../tests/test_inventory.py)
+
 ## 경고가 오탐이라면
+
+**직접 카메라를 확인하세요.** [공개 실사진 평가](../docs/VISION_EVALUATION.md)에서 엉킴 라벨 9장 모두를 정상으로 분류했습니다. 결함 표시가 없는 17장의 오탐은 0건이었습니다. 이 표본으로 개인 P1S의 성능을 보장할 수 없습니다.
 
 **경고 사진과 실시간 영상 비교 → 정상으로 표시 → 다음 판독에 같은 프린터의 정상 예시 반영**
 
@@ -45,7 +58,7 @@
 
 ## 검증 범위
 
-Mac과 서버는 **0.2.2**, iPhone은 **0.2.1 빌드 11**입니다. 실기 기록은 기존 P1S 한 대에서 확인한 결과입니다.
+Mac과 서버는 **0.3.0**, iPhone은 **0.3.0 빌드 12**입니다. 실기 기록은 기존 P1S 한 대에서 확인한 결과입니다.
 
 | 검증 방식 | 결과 |
 | --- | --- |
@@ -54,7 +67,7 @@ Mac과 서버는 **0.2.2**, iPhone은 **0.2.1 빌드 11**입니다. 실기 기�
 | 실제 iPhone과 Mac | Wi-Fi를 끈 iPhone에서 진행률과 카메라를 확인했습니다. iPhone에서 바꾼 정비 시간이 Mac에서 탭을 다시 열었을 때 일치했습니다. |
 | 실제 잠금 화면 | printowl을 닫고 iPhone을 잠근 상태에서 ntfy **테스트 알림**을 확인했습니다. |
 | 합성 데이터와 모의 시각 | 반복 이상, 5분 간격 최대 6회 발송, 정상 확인, 중복 차단, 오래된 상태와 작업 변경을 시험했습니다. [감시 테스트](../tests/test_auto_vision.py) · [알림 테스트](../tests/test_ntfy_push.py) |
-| 남은 검증 | 실물 엉킴에 대한 오탐률·미탐률과 장비 자동 일시정지는 검증하지 않았습니다. microSD 인식만으로 읽기·쓰기 성공을 판정하지 않습니다. |
+| 남은 검증 | 개인 P1S의 연속 영상에 대한 오탐률·미탐률과 장비 자동 일시정지는 검증하지 않았습니다. microSD 인식만으로 읽기·쓰기 성공을 판정하지 않습니다. |
 
 **실제 P1S에는 제어 명령을 보내지 않습니다.** 30분이 지나도 출력을 자동으로 멈추지 않습니다. 알림을 받으면 영상을 확인하고 필요한 조작은 사용자가 Bambu Studio나 Bambu Handy에서 합니다. printowl은 무인 출력의 안전을 보장하지 않습니다.
 
@@ -85,6 +98,8 @@ python3 -B -m unittest discover -s tests
 ## English
 
 **printowl** monitors one or more Bambu Lab P1S printers from macOS and iPhone. An always-on Windows PC on the printer’s LAN collects status and camera frames. The clients connect through Tailscale Serve. Python and SQLite keep job and maintenance history on the server. The Mac app uses AppKit and WebKit, and the iPhone app uses SwiftUI.
+
+Version 0.3.0 links active trays to registered spools, debits confirmed usage once on completion and tracks storage readings and service intervals. [Testing on public photos](../docs/VISION_EVALUATION.md) found nine misses in nine spaghetti samples and no false positives among 17 unflagged frames. Check the camera directly.
 
 For a local demo, run the commands [above](#장비-없이-체험) inside the checkout. For hardware use, [build the Windows installer](../packaging/windows/build_install.py), follow the [home server guide](../docs/ALWAYS_ON.md) and point both clients to the same private HTTPS URL.
 

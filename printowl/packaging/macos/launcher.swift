@@ -49,7 +49,7 @@ struct PrintowlLauncher {
     }
 }
 
-private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidation, WKNavigationDelegate {
+private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidation, WKNavigationDelegate, WKUIDelegate {
     private let status = NSTextField(labelWithString: "로컬 대시보드를 시작하고 있습니다.")
     private let notice = NSTextField(wrappingLabelWithString: "")
     private let remoteAddress = UserDefaults.standard.string(forKey: RemoteDashboard.preferenceKey)
@@ -61,6 +61,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if isRemote { configuration.websiteDataStore = .nonPersistent() }
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
+        view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
         return view
     }()
@@ -363,6 +364,25 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
         return url.port == dashboard.port
     }
 
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard frame.isMainFrame, isDashboardURL(frame.request.url), let window = window else {
+            completionHandler(nil)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.message = "단일 소재로 슬라이스한 .3mf 파일에서 사용량을 읽습니다."
+        panel.beginSheetModal(for: window) { result in
+            guard result == .OK, let file = panel.url, file.pathExtension.lowercased() == "3mf" else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler([file])
+        }
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else {
@@ -427,7 +447,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if failure.domain == "WebKitErrorDomain" && failure.code == 102 && (isRemote || !webView.isHidden) { return }
         if dashboard != nil {
             showStatus(isRemote
-                       ? "원격 모니터에 연결할 수 없습니다. Tailscale과 서버 상태를 확인한 뒤 ⌘R을 누르세요."
+                       ? "연결할 수 없습니다. 이 Mac에서 Tailscale을 켜고 집 서버가 온라인인지 확인한 뒤 ⌘R을 누르세요."
                        : "대시보드를 불러올 수 없습니다. ⌘R로 다시 시도해 주세요.")
         }
     }

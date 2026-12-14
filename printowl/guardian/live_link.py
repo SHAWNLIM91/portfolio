@@ -27,6 +27,7 @@ import socket
 import threading
 import time
 
+from guardian import inventory
 from guardian import harness
 from guardian.live_input import normalize_live_document
 from guardian.p1s_lan import (
@@ -109,6 +110,7 @@ class LiveLink:
         self._store_closed = False
         self._active_sock = None
         self.report_state = ReportState()
+        self._new_inventory_session = True
         self.state = "stopped"
         self.state_since = None
         self.error = None
@@ -200,39 +202,62 @@ class LiveLink:
                 self.reports_invalid += 1
                 return False
             before = (self.report_state.job_id, self.report_state.fields.get("gcode_state"))
-            if not self.report_state.apply(report, at):
-                # "info"/"system" messages, print={} or only invalid values: not a new status.
-                if isinstance(report.get("print"), dict):
+            status = self.report_state.apply(report, at)
+            if not status:
+                block = report.get("print")
+                if isinstance(block, dict):
                     self.reports_ignored += 1
-                return False
-            row = self.report_state.observation(at)
-            try:
-                normalize_live_document({"observations": [row]})
-            except ValueError:
-                self.reports_invalid += 1
-                return False
-            self.observations.append(row)
-            del self.observations[:-self.window]
-            self.reports_total += 1
-            current = (self.report_state.job_id, self.report_state.fields.get("gcode_state"))
-            previous_report = self.last_report_at
-            continuous = (current == before and self._printing_since is not None and self.state == "receiving"
-                          and 0 < (at - datetime.fromisoformat(previous_report)).total_seconds() <= self.max_age)
-            if current[1] != "RUNNING" or not current[0]:
-                self._printing_since = None
-            elif (current != before or self._printing_since is None or self.state != "receiving"
-                  or (at - datetime.fromisoformat(self.last_report_at)).total_seconds() > self.max_age):
-                self._printing_since = at
-            self.last_report_at = at.isoformat()
-            self._set_state("receiving")
-            self.error = None
-            changed = before != current
+                if (not isinstance(block, dict) or not ("ams" in block or "vt_tray" in block)
+                        or before[1] not in {"RUNNING", "PAUSE"} or not before[0]
+                        or self._new_inventory_session):
+                    return False
+                # A short-lived tray change matters even between two identical job heartbeats.
+                row = self.report_state.observation(at)
+                supply = self.report_state.display()["filament"]
+            else:
+                row = self.report_state.observation(at)
+                try:
+                    normalize_live_document({"observations": [row]})
+                except ValueError:
+                    self.reports_invalid += 1
+                    return False
+                self.observations.append(row)
+                del self.observations[:-self.window]
+                self.reports_total += 1
+                current = (self.report_state.job_id, self.report_state.fields.get("gcode_state"))
+                previous_report = self.last_report_at
+                continuous = (current == before and self._printing_since is not None and self.state == "receiving"
+                              and 0 < (at - datetime.fromisoformat(previous_report)).total_seconds() <= self.max_age)
+                if current[1] != "RUNNING" or not current[0]:
+                    self._printing_since = None
+                elif (current != before or self._printing_since is None or self.state != "receiving"
+                      or (at - datetime.fromisoformat(self.last_report_at)).total_seconds() > self.max_age):
+                    self._printing_since = at
+                self.last_report_at = at.isoformat()
+                self._set_state("receiving")
+                self.error = None
+                changed = before != current
+                supply = self.report_state.display()["filament"]
+                label = self.report_state.fields.get("subtask_name")
+                finish = report["print"].get("gcode_state") == "FINISH"
+                first = self._new_inventory_session
+                if row["job"].get("id") and row["job"].get("state") in inventory.OPEN | {"COMPLETED", "FAILED", "IDLE"}:
+                    self._new_inventory_session = False
+        if not status:
+            with self._store_gate:
+                if not self._store_closed:
+                    inventory.observe(self.store, row["job"], row["received_at"], None, supply, feed_only=True)
+            return False
         if continuous:
             with self._store_gate:
                 if not self._store_closed:
                     self.store.record_printing_interval(previous_report, at.isoformat())
         if changed or self._evaluation_due():
             self._safe_evaluate(at)
+        with self._store_gate:
+            if not self._store_closed:
+                inventory.observe(self.store, row["job"], row["received_at"], label, supply,
+                                  explicit_finish=finish, new_session=first)
         return True
 
     def _safe_handle(self, payload):
@@ -275,6 +300,7 @@ class LiveLink:
             established = True
             with self._lock:
                 self.report_state.reset()  # values from an earlier session are not current
+                self._new_inventory_session = True
                 self.sessions += 1
                 self.session_started_at = self._now().isoformat()
                 self._set_state("awaiting_report")

@@ -13,6 +13,9 @@ import re
 import sys
 from pathlib import Path
 import sqlite3
+
+from guardian import inventory, supplies, supply_panel
+from guardian.mobile_views import care_cards, due_cards
 from threading import Event, Lock, Thread
 import traceback
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -76,6 +79,7 @@ MONITORING = {"MONITORING": "감시 중", "MONITORING_UNAVAILABLE": "감시 불�
 SOURCE = {"mock": "모의", "replay": "재생", "live": "Live(정규화 입력)", "live-lan": "Live(P1S LAN 읽기 전용 수신)"}
 # POST paths that must carry a same-origin ``Origin`` header (not just "absent or equal").
 SAME_ORIGIN_REQUIRED = {
+    "/supplies",
     "/studio/open", "/camera/vision", "/weather/location", "/weather/clear", "/weather/record",
     "/vision/normal", "/vision/forget", "/printer/add", "/printer/register", "/printer/retry", "/printer/remove", "/microsd/checks",
 }
@@ -595,6 +599,16 @@ class App:
         if message:
             level, role = ("banner-error", "alert") if message_level == "warn" else ("banner-success", "status")
             parts.append("<p class='banner %s' role='%s'>%s</p>" % (level, role, e(message)))
+        if view in ("materials", "maintenance"):
+            parts.append(supply_panel.local_panel(self.store, view, form_context(scenario, auto_pause)))
+        if view in ("dashboard", "preflight"):
+            cards = due_cards(self.store)
+            if view == "preflight":
+                cards.extend(care_cards(self.store))
+            for card in cards:
+                info = [f'{r["label"]} {r["value"]}' for r in card["rows"]]
+                parts.append("<section class='card'><h2>%s</h2><p>%s</p></section>" % (
+                    e(card["title"]), e(" · ".join(info + card["notes"]))))
         if view == "dashboard":
             parts.append(self._dashboard(state))
         elif view == "print":
@@ -742,7 +756,7 @@ class App:
         refresh_attr = f" data-refresh='/ui/print-status?scenario={scenario}'" if refresh else ""
         context = form_context(scenario, auto_pause) + "<input type='hidden' name='view' value='print'>"
         camera_html = print_camera(data["camera"], camera["vision"], context, live=live)
-        return ("<div class='print-grid'>"
+        return ("<p class='note'>비전이 엉킴을 놓칠 수 있습니다. 카메라로도 확인하세요.</p><div class='print-grid'>"
                 f"{camera_html}"
                 f"<div id='dashboard-live' class='print-summary'{refresh_attr}>{self._vision_card(state)}{render_print_status(data, alert)}</div></div>"
                 f"{self._setup_link(state)}"
@@ -1014,6 +1028,8 @@ class App:
             "<option value='%d' %s>#%d %s %s %s</option>" % (
                 sp["id"], "selected" if job.get("spool_id") == sp["id"] else "", sp["id"],
                 e(sp["maker"] or ""), e(sp["product"] or ""), e(sp["material"] or "")) for sp in spools)
+        run = self.store._one("SELECT * FROM material_runs WHERE job_key=? ORDER BY id DESC LIMIT 1", (job["job_key"],))
+        selector = "<label>스풀 연결<select name='spool_id'>%s</select></label>" % options
         linked = self.store.get_spool(job["spool_id"]) if job.get("spool_id") else None
         duration = "Unknown"
         if job.get("first_observed_at") and job.get("last_observed_at") and job["first_observed_at"] != job["last_observed_at"]:
@@ -1028,17 +1044,17 @@ class App:
                 "<dt>결과 메모(사용자)</dt><dd>%s</dd><dt>점검 메모(사용자, 모델 소견과 분리)</dt><dd>%s</dd><dt>관련 사건 수</dt><dd>%d</dd></dl>"
                 "<form class='inline' method='post' action='/jobs/annotate'><input type='hidden' name='job_key' value='%s'>"
                 "<input type='hidden' name='scenario' value='%s'><input type='hidden' name='auto_pause' value='%s'>"
-                "<label>스풀 연결<select name='spool_id'>%s</select></label>"
+                "%s"
                 "<label>결과 메모<input name='result_note' value='%s' placeholder='예: 출력 완료, 표면 양호'></label>"
                 "<label>점검 메모<input name='user_check_note' value='%s' placeholder='예: 노즐 주변 필라멘트 엉킴 확인'></label>"
                 "<div><button type='submit'>기록 저장</button></div></form>"
-                "<p class='note'>사용 재료량은 출처가 없으므로 기록하지 않습니다. 결과가 화면에서 확인되지 않으면 Unknown으로 둡니다.</p>%s</section>") % (
+                "<p class='note'>실시간 출력의 스풀과 사용량은 필라멘트 탭에서 관리합니다. 결과가 화면에서 확인되지 않으면 Unknown으로 둡니다.</p>%s</section>") % (
             e(job["job_key"]), e(job["job_id"] or "Unknown"), e(JOB_STATE.get(job["last_state"])), e(num(job["progress_pct"], "%")),
             e(num(job["layer"])), e(num(job["total_layers"])), e(job["first_observed_at"] or "Unknown"), e(job["last_observed_at"] or "Unknown"),
             e(duration),
             e("#%d %s %s %s" % (linked["id"], linked["maker"] or "", linked["product"] or "", linked["material"] or "")) if linked else "연결 안 됨",
             e(job["result_note"] or "—"), e(job["user_check_note"] or "—"), len(s["events"]),
-            e(job["job_key"]), e(scenario), "on" if auto_pause else "off", options, e(job["result_note"] or ""),
+            e(job["job_key"]), e(scenario), "on" if auto_pause else "off", e(inventory.receipt(run, linked)) if run else selector, e(job["result_note"] or ""),
             e(job["user_check_note"] or ""), weather_html)
 
     def _environment(self):
@@ -1082,7 +1098,7 @@ class App:
                 "<label>잔량(g)<input name='remaining_g' type='number' step='1' min='0'></label>"
                 "<label>잔량 출처<input name='remaining_source' placeholder='예: 저울'></label>"
                 "<label>메모<input name='note'></label><div><button type='submit'>스풀 등록</button></div></form>"
-                "<p class='note'>입력하지 않은 항목은 정보 부족으로 표시합니다. 사용량 차감 추정은 하지 않습니다.</p></section>") % (table, hidden)
+                "<p class='note'>입력하지 않은 항목은 정보 부족으로 표시합니다. 스풀과 사용량을 연결하면 완료 확인 후 한 번 차감합니다.</p></section>") % (table, hidden)
 
     def _maintenance(self, scenario, auto_pause):
         history = self.store.maintenance_by_part()
@@ -1150,6 +1166,16 @@ class App:
         scenario = form.get("scenario", DEFAULT_SCENARIO)
         scenario = scenario if scenario in CATALOGUE else DEFAULT_SCENARIO
         auto = form.get("auto_pause", "off") == "on"
+        if path == "/supplies":
+            tab = "materials"
+            try:
+                data = json.loads(form.get("payload", ""))
+                if isinstance(data, dict) and data.get("op") == "service":
+                    tab = "maintenance"
+                supplies.save(self.store, data)
+            except (TypeError, ValueError, RecursionError):
+                return view_url(scenario, auto, tab, msg="저장할 수 없습니다. 최신 값과 공급 위치를 확인하세요.", msg_level="warn")
+            return view_url(scenario, auto, tab, msg="저장했습니다.")
         if path == "/vision/normal":
             if self.mark_vision_normal(form.get("incident_id")):
                 return view_url("lan", False, "print", msg="정상 확인을 저장하고 이 사건의 알림을 종료했습니다.")
@@ -1188,7 +1214,7 @@ class App:
         elif path == "/jobs/annotate":
             self.store.annotate_job(form.get("job_key"), spool_id=form.get("spool_id") or None,
                                     result_note=form.get("result_note", ""), user_check_note=form.get("user_check_note", ""),
-                                    clear_spool=not form.get("spool_id"))
+                                    clear_spool="spool_id" in form and not form.get("spool_id"))
             view, message = "jobs", "작업 기록을 저장했습니다."
         elif path == "/weather/location":
             self.store.set_weather_location(form.get("label"), form.get("latitude"), form.get("longitude"))
@@ -1474,7 +1500,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
 
             try:
                 remote = make_remote_server(snapshot=app.remote_snapshot, frame=app.remote_frame, views=app.remote_view,
-                                            register_spool=app.store.register_remote_spool,
+                                            register_spool=app.store.register_remote_spool, supply_store=app.store,
                                             save_hours=app.store.save_hour_baseline,
                                             register_maintenance=app.store.register_remote_maintenance,
                                             update_maintenance=app.store.update_maintenance,

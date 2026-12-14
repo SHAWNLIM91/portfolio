@@ -2,6 +2,8 @@
 
 from itertools import islice
 
+from guardian import inventory, service_due, supplies
+
 from guardian.dashboard_observation import local_time
 from guardian.dashboard_overview import overview_alert
 from guardian.dashboard_print import JOB_LABELS
@@ -91,14 +93,37 @@ def _jobs(store, state, month=None, page=1):
     cards = []
     for job in islice(jobs, offset, offset + MOBILE_JOB_LIMIT):
         spool = spools.get(job.get("spool_id"), {})
+        run = store._one("SELECT * FROM material_runs WHERE job_key=? ORDER BY id DESC LIMIT 1", (job["job_key"],))
+        usage = inventory.receipt(run, spool) if run else None
         title = current["job_name"] if job["job_key"] == state.get("job_key") else None
         cards.append(_card(title or "출력 작업", (
             ("마지막 관측", local_time(job["last_observed_at"])),
             ("진행률", _measure(job["progress_pct"], "%")),
             ("출처", "P1S 직접 수신" if job["source"] == "live-lan" else "정규화된 실기 입력"),
             ("필라멘트", spool.get("product") or spool.get("material") or "미연결"),
-        ), status=JOB_LABELS.get(job["last_state"], "상태 확인 중"), notes=(job.get("result_note"), job.get("user_check_note"))))
+        ), status=JOB_LABELS.get(job["last_state"], "상태 확인 중"), notes=(usage, job.get("result_note"), job.get("user_check_note"))))
     return cards or [_card("작업 기록", notes=("저장된 실기 작업이 없습니다.",))], meta
+
+
+def due_cards(store):
+    return [_card(f'{r["part"]} · {r["kind"]}', status="정비 시기 도래", tone="warn",
+                  notes=(r["status"], "정비한 뒤 새 이력을 등록하세요."))
+            for r in service_due.rules(store) if r["due"]]
+
+
+def care_cards(store):
+    def elapsed(days):
+        return f"{days}일 경과" if days is not None else "미확인"
+
+    def card(s):
+        label = inventory.CHANNELS.get(s["channel"], "위치 미지정")
+        rh = f'{s["rh"]:g}% · {s["sampled"]}' if s["rh"] is not None else "미측정"
+        return _card(s["label"], (("공급", label), ("개봉 후", elapsed(s["age"])),
+                                  ("건조 후", elapsed(s["dry_age"])), ("보관함 습도", rh)),
+                     notes=(s["verdict"], s["guide"]))
+
+    items = supplies.summary(store, "materials")["spools"]
+    return [card(s) for s in sorted(items, key=lambda s: not s["channel"])[:20]]
 
 
 def _materials(store):
@@ -162,17 +187,19 @@ def _maintenance(store):
 def mobile_view(section, *, store, state, weather, month=None, page=1, microsd_checks=None):
     meta = {}
     if section == "dashboard":
-        cards = _dashboard(state)
+        cards = _dashboard(state) + due_cards(store)
     elif section == "preflight":
         cards = [storage_summary(storage_status(state)), _weather(weather()), storage_history(store)]
         if microsd_checks is not None:
             cards.insert(1, manual_storage_summary(microsd_checks))
+        cards.extend(care_cards(store) + due_cards(store))
     elif section == "jobs":
         cards, meta = _jobs(store, state, month, page)
     elif section == "materials":
         cards = _materials(store)
     elif section == "maintenance":
         cards, meta = _maintenance(store)
+        cards.extend(due_cards(store))
     else:
         raise ValueError("unknown mobile view")
     return {"version": 1, "section": section, "cards": cards, **meta}

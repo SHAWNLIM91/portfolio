@@ -465,6 +465,7 @@ final class PrinterMonitor: ObservableObject {
     @Published private(set) var response: MonitorResponse?
     @Published private var displayedFrame: DisplayedFrame?
     @Published private(set) var frameLoadingFailed = false
+    @Published private(set) var connectionHint: String?
     @Published private(set) var connection = Connection.unconfigured
     @Published private(set) var compatibility = ServerCompatibility.unconfigured
     @Published private(set) var compatibilityCheckedAt: Date?
@@ -725,6 +726,7 @@ final class PrinterMonitor: ObservableObject {
     func run(address: String, active: Bool) async {
         let id = UUID()
         monitorID = id
+        connectionHint = nil
         clearCamera()
         response = nil
         guard active, let endpoint = MonitorEndpoint(address) else {
@@ -750,11 +752,20 @@ final class PrinterMonitor: ObservableObject {
                 let snapshot = try decoder.decode(MonitorResponse.self, from: data)
                 guard snapshot.version == 1 else { throw MonitorError.invalidResponse }
                 response = snapshot
+                connectionHint = nil
                 connection = .connected
                 updateCamera(snapshot.print.camera, endpoint: endpoint, monitorID: id)
             } catch {
                 guard !Task.isCancelled, monitorID == id else { return }
                 connection = .unavailable
+                switch error {
+                case MonitorError.httpStatus(401), MonitorError.httpStatus(403):
+                    connectionHint = "접근 권한을 확인하세요. Tailscale에서 서버 소유자 계정으로 연결하세요."
+                case MonitorError.httpStatus(_), MonitorError.invalidResponse, is DecodingError:
+                    connectionHint = "서버 응답을 읽지 못했습니다. 설정의 주소와 집 서버의 printowl 버전을 확인하세요."
+                default:
+                    connectionHint = "인터넷 연결과 iPhone의 Tailscale 연결을 켜고 집 서버가 온라인인지 확인하세요."
+                }
                 clearCamera()
             }
             try? await Task.sleep(for: .seconds(3))
@@ -818,5 +829,50 @@ final class PrinterMonitor: ObservableObject {
         guard http.statusCode == 200 else { throw MonitorError.httpStatus(http.statusCode) }
         guard http.mimeType == mimeType, data.count <= sizeLimit else { throw MonitorError.invalidResponse }
         return data
+    }
+}
+
+struct SupplySnapshot: Decodable {
+    struct Spool: Decodable, Identifiable {
+        let id: Int
+        let label, channel, storage, opened, dried, verdict: String
+        let remaining, rh: Double?
+        let sampled, guide, url: String?
+        let age, dryAge: Int?
+    }
+    struct Run: Decodable, Identifiable {
+        let id, revision: Int
+        let label, state, channel, receipt: String
+        let assignment, basis: String?
+        let grams: Double?
+        let spool: Int?
+        let editable: Bool
+    }
+    struct Rule: Decodable, Identifiable {
+        let record, version, revision, every: Int
+        let part, kind, unit, basis, status: String
+        let due: Bool
+        var id: Int { record }
+    }
+    let revision: Int
+    let spools: [Spool]
+    let runs: [Run]
+    let rules: [Rule]
+}
+
+extension PrinterMonitor {
+    func supplies(_ section: PrintowlSection, endpoint: MonitorEndpoint) async throws -> SupplySnapshot {
+        let url = try endpoint.url(path: "/api/v1/supplies/" + section.rawValue)
+        let data = try await fetch(url, mimeType: "application/json", sizeLimit: 1024 * 1024)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(SupplySnapshot.self, from: data)
+    }
+
+    func saveSupply<T: Encodable>(_ body: T, endpoint: MonitorEndpoint) async throws {
+        let data = try await post(body, url: endpoint.url(path: "/api/v1/supplies"), origin: endpoint.address)
+        guard try JSONDecoder().decode([String: Bool].self, from: data)["saved"] == true else {
+            throw MonitorError.invalidResponse
+        }
     }
 }

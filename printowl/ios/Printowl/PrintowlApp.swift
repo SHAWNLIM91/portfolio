@@ -250,6 +250,13 @@ private struct MonitorScreen: View {
                 .padding(.vertical, 10)
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if let hint = monitor.connectionHint {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("원격 연결 끊김", systemImage: "wifi.slash").foregroundStyle(.orange)
+                            Text(hint).font(.subheadline)
+                            Text("자동으로 다시 연결합니다.").font(.caption).foregroundStyle(.secondary)
+                        }.monitorCard()
+                    }
                     if let alert = monitor.visionAlert {
                         alertCard(alert)
                     }
@@ -430,7 +437,7 @@ private struct MonitorScreen: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("P1S에 연결")
                 .font(.headline)
-            Text("Mac의 printowl Tailscale HTTPS 주소를 입력하세요.")
+            Text("집 서버의 printowl Tailscale HTTPS 주소를 입력하세요.")
                 .foregroundStyle(Self.secondaryText)
             Button("연결 설정") { section = .settings }
                 .buttonStyle(.bordered)
@@ -542,6 +549,8 @@ private struct MonitorScreen: View {
                  ? (monitor.response?.vision.stateLabel ?? "자동 감시 상태 확인 중") : "자동 감시 상태 확인 불가")
                 .foregroundStyle(Self.secondaryText)
                 .font(.subheadline)
+            Text("비전이 엉킴을 놓칠 수 있습니다. 카메라로도 확인하세요.")
+                .foregroundStyle(Self.secondaryText).font(.caption)
         }
         .monitorCard()
     }
@@ -785,6 +794,10 @@ private struct SectionPanel: View {
             if section == .materials {
                 Button { addingSpool = true } label: { Label("스풀 등록", systemImage: "plus") }
                     .buttonStyle(.borderedProminent)
+            }
+            if section == .materials || section == .maintenance {
+                SupplyPanel(monitor: monitor, section: section, address: address, active: active) { revision += 1 }
+                    .id("\(address)/\(section.rawValue)/\(revision)")
             }
             if section == .jobs, !months.isEmpty {
                 ScrollView(.horizontal) {
@@ -1645,5 +1658,259 @@ private struct ConnectionSettings: View {
         let allowed = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) == true
         notifications = allowed
         notificationFeedback = allowed ? nil : "iPhone 설정에서 printowl 알림을 허용할 수 있습니다."
+    }
+}
+
+private func supplyChannel(_ key: String) -> String {
+    if key == "external" { return "외부 스풀" }
+    let pair = key.split(separator: ".")
+    return pair.count == 2 ? "AMS \(pair[0]) · 슬롯 \(pair[1])" : "위치 미지정"
+}
+
+private struct SupplyPanel: View {
+    let monitor: PrinterMonitor
+    let section: PrintowlSection
+    let address: String
+    let active: Bool
+    let refresh: () -> Void
+    @State private var data: SupplySnapshot?
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(section == .materials ? "작업별 사용량" : "부품별 정비 알림").font(.headline)
+                Spacer()
+                Button(action: refresh) { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("새로고침")
+            }
+            if let problem {
+                Text(problem).font(.footnote).foregroundStyle(.orange)
+            } else if let data, let endpoint = MonitorEndpoint(address) {
+                if section == .materials {
+                    Text("예상량을 저장하면 완료 시 한 번 차감합니다. 완료 후 저장하면 즉시 차감합니다. 공급이 바뀐 작업은 보류합니다.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if data.runs.isEmpty { Text("새 출력이 감지되면 여기에 표시됩니다.").font(.footnote) }
+                    ForEach(data.runs) { run in
+                        SupplyForm(item: .run(run), data: data, monitor: monitor, endpoint: endpoint, saved: refresh)
+                    }
+                    Text("공급 위치와 보관 관리").font(.headline)
+                    Text("보관함에서 직접 측정한 습도만 입력하세요. 날짜와 측정일은 한국 시간 기준입니다.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if data.spools.isEmpty { Text("먼저 스풀을 등록하세요.").font(.footnote) }
+                    ForEach(data.spools) { spool in
+                        SupplyForm(item: .spool(spool), data: data, monitor: monitor, endpoint: endpoint, saved: refresh)
+                    }
+                } else {
+                    Text(data.rules.isEmpty ? "정비 이력을 먼저 등록하세요." :
+                        "같은 부품과 작업 종류의 최근 정비가 기준입니다. 0을 입력하면 알림이 꺼집니다.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    ForEach(data.rules) { rule in
+                        SupplyForm(item: .rule(rule), data: data, monitor: monitor, endpoint: endpoint, saved: refresh)
+                    }
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .monitorCard()
+        .task(id: active) {
+            guard active, let endpoint = MonitorEndpoint(address) else { return }
+            do {
+                let result = try await monitor.supplies(section, endpoint: endpoint)
+                try Task.checkCancellation()
+                data = result
+                problem = nil
+            } catch MonitorError.httpStatus(404) {
+                problem = "이 기능은 집 서버 printowl 0.3.0부터 사용할 수 있습니다."
+            } catch {
+                if !Task.isCancelled { problem = "불러오지 못했습니다. 연결 후 새로고침하세요." }
+            }
+        }
+    }
+}
+
+private struct SupplyForm: View {
+    enum Item {
+        case run(SupplySnapshot.Run)
+        case spool(SupplySnapshot.Spool)
+        case rule(SupplySnapshot.Rule)
+    }
+    let item: Item
+    let data: SupplySnapshot
+    let monitor: PrinterMonitor
+    let endpoint: MonitorEndpoint
+    let saved: () -> Void
+    @State private var spool = 0
+    @State private var amount = ""
+    @State private var basis = "슬라이서 예상"
+    @State private var channel = ""
+    @State private var opened = ""
+    @State private var dried = ""
+    @State private var storage = ""
+    @State private var humidity = ""
+    @State private var correction = ""
+    @State private var unit = "hours"
+    @State private var interval = ""
+    @State private var busy = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Divider()
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 12) {
+                switch item {
+                case .run(let run):
+                    Text([supplyChannel(run.channel), run.assignment, data.spools.first { $0.id == run.spool }?.label]
+                        .compactMap { $0 }.joined(separator: " · ")).font(.footnote)
+                    if run.editable && !data.spools.isEmpty {
+                        Picker("사용한 스풀", selection: $spool) {
+                            Text("선택").tag(0)
+                            ForEach(data.spools) { Text($0.label).tag($0.id) }
+                        }
+                        field("사용량 (g) · 비우면 연결만", $amount, .decimalPad)
+                        if run.state == "COMPLETED" {
+                            Picker("사용량 출처", selection: $basis) {
+                                Text("슬라이서 예상").tag("슬라이서 예상")
+                                Text("저울 실측").tag("저울 실측")
+                            }
+                        } else {
+                            Text("슬라이서 예상량을 입력하세요.").font(.footnote)
+                        }
+                        saveButton(run.state == "COMPLETED" && !amount.isEmpty ? "저장하고 차감" : "작업에 저장")
+                            .disabled(spool == 0)
+                    }
+                case .spool(let s):
+                    spoolFields(s)
+                    saveButton("스풀 정보 저장")
+                case .rule(let r):
+                    Text("최근 정비 · \(r.basis)").font(.footnote)
+                    Picker("기준", selection: $unit) {
+                        Text("가동시간").tag("hours")
+                        Text("정비일").tag("days")
+                    }.pickerStyle(.segmented)
+                    field(unit == "hours" ? "알림 간격 (시간)" : "알림 간격 (일)", $interval, .numberPad)
+                    saveButton("주기 저장")
+                }
+                if let errorMessage { Text(errorMessage).foregroundStyle(.orange).font(.footnote) }
+            }
+            .padding(.top, 8).disabled(busy)
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                switch item {
+                case .run(let r):
+                    Text(r.label)
+                    Text((["PRINTING": "출력 중", "PAUSED": "일시정지", "COMPLETED": "완료",
+                           "FAILED": "실패"][r.state] ?? "종료 미확인") + " · " + r.receipt).font(.footnote).foregroundStyle(.secondary)
+                case .spool(let s):
+                    Text(s.label)
+                    Text(supplyChannel(s.channel) + " · " + (s.remaining.map { "\($0.formatted()) g" } ?? "잔량 미입력"))
+                    Text((s.age.map { "개봉 \($0)일 · " } ?? "개봉일 미입력 · ") + s.verdict)
+                        .font(.footnote).foregroundStyle(.secondary)
+                case .rule(let r):
+                    Text("\(r.part) · \(r.kind)")
+                    Text(r.status).font(.footnote).foregroundStyle(r.due ? Color.orange : Color.secondary)
+                }
+            }.font(.subheadline).fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear {
+            switch item {
+            case .run(let r):
+                spool = r.spool ?? 0
+                amount = r.grams.map { String($0) } ?? ""
+                basis = r.basis ?? "슬라이서 예상"
+            case .spool(let s):
+                channel = s.channel
+                opened = s.opened
+                dried = s.dried
+                storage = s.storage
+            case .rule(let r):
+                interval = String(r.every)
+                unit = r.unit
+            }
+        }
+    }
+
+    @ViewBuilder private func spoolFields(_ s: SupplySnapshot.Spool) -> some View {
+        if let guide = s.guide { Text(guide).font(.footnote) }
+        if let days = s.dryAge { Text("건조 후 \(days)일 경과").font(.footnote) }
+        if let value = s.rh, let day = s.sampled { Text("보관함 \(value.formatted())% · \(day)").font(.footnote) }
+        Picker("공급 위치", selection: $channel) {
+            Text("위치 미지정").tag("")
+            Text("외부 스풀").tag("external")
+            ForEach(0..<16, id: \.self) { slot in
+                let key = "\(slot / 4 + 1).\(slot % 4 + 1)"
+                Text(supplyChannel(key)).tag(key)
+            }
+        }
+        field("개봉일 (YYYY-MM-DD)", $opened, .numbersAndPunctuation)
+        field("마지막 건조일 (YYYY-MM-DD)", $dried, .numbersAndPunctuation)
+        field("보관 방식", $storage, .default)
+        field("오늘 측정한 보관함 습도 (%)", $humidity, .decimalPad)
+        field("잔량 보정 (g) · 선택", $correction, .decimalPad)
+    }
+
+    private func field(_ label: String, _ value: Binding<String>, _ keyboard: UIKeyboardType) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            TextField(label, text: value).keyboardType(keyboard).textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private func saveButton(_ title: String) -> some View {
+        Button(busy ? "저장 중…" : title) {
+            Task { await submit() }
+        }.buttonStyle(.borderedProminent)
+    }
+
+    private enum InputError: Error { case invalid }
+    private func number(_ value: String) throws -> Double? {
+        if value.isEmpty { return nil }
+        guard let amount = Double(value.replacingOccurrences(of: ",", with: ".")), amount.isFinite,
+              amount >= 0 else { throw InputError.invalid }
+        return amount
+    }
+
+    @MainActor private func submit() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            switch item {
+            case .run(let r):
+                struct Use: Encodable {
+                    let op = "usage"
+                    let id, revision, spool: Int
+                    let grams: Double?
+                    let basis: String?
+                }
+                let grams = try number(amount)
+                try await monitor.saveSupply(Use(id: r.id, revision: r.revision, spool: spool,
+                                                 grams: grams, basis: grams == nil ? nil : basis), endpoint: endpoint)
+            case .spool(let s):
+                struct Slot: Encodable {
+                    let op = "slot"
+                    let id, revision: Int
+                    let channel, opened, dried, storage: String
+                    let rh, remaining: Double?
+                }
+                try await monitor.saveSupply(Slot(id: s.id, revision: data.revision, channel: channel, opened: opened,
+                    dried: dried, storage: storage, rh: number(humidity), remaining: number(correction)), endpoint: endpoint)
+            case .rule(let r):
+                struct Service: Encodable {
+                    let op = "service"
+                    let record, version, revision, every: Int
+                    let unit: String
+                }
+                guard let every = Int(interval) else { throw InputError.invalid }
+                try await monitor.saveSupply(Service(record: r.record, version: r.version, revision: r.revision,
+                                                     every: every, unit: unit), endpoint: endpoint)
+            }
+            saved()
+        } catch MonitorError.httpStatus(409) {
+            errorMessage = "다른 기기에서 변경했거나 이미 사용 중인 위치입니다. 새로고침해 주세요."
+        } catch {
+            errorMessage = "저장 실패 · 연결 상태와 날짜, 사용량, 주기를 확인해 주세요."
+        }
     }
 }

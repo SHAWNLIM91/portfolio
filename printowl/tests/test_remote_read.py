@@ -75,6 +75,30 @@ class RemoteReadTests(unittest.TestCase):
         head, _, body = bytes(sock.response).partition(b"\r\n\r\n")
         return int(head.split(b" ")[1]), head.lower(), body
 
+    def test_owner_supplies_api_and_conflict(self):
+        store = Store()
+        self.addCleanup(store.close)
+        spool = store.add_spool(product="PLA Basic", material="PLA", remaining_g=900)
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame, port=0,
+                               supply_store=store)
+        (_, self.handler), _ = server.call_args
+        path = "/api/v1/supplies"
+        self.assertEqual(self.request(path + "/materials", owner="other@example.com")[0], 403)
+        status, _, body = self.request(path + "/materials")
+        self.assertEqual(status, 200)
+        snapshot = json.loads(body)
+        payload = json.dumps(dict(op="slot", id=spool, revision=snapshot["revision"], channel="1.1",
+                                  storage="box", opened="", dried="")).encode()
+        headers = ["Content-Type: application/json", f"Content-Length: {len(payload)}"]
+        self.assertEqual(self.request(path, method="POST", headers=headers, body=payload)[0], 403)
+        headers.append("Origin: https://" + HOST)
+        for expected in [200, 409]:
+            self.assertEqual(self.request(path, method="POST", headers=headers, body=payload)[0], expected)
+        self.assertEqual(json.loads(self.request(path + "/materials")[2])["spools"][0]["channel"], "1.1")
+        self.assertEqual(json.loads(self.request(path + "/maintenance")[2])["spools"], [])
+        self.assertEqual(self.request(path + "/jobs")[0], 404)
+
     def enable_views(self, views):
         with patch("guardian.remote_read.ThreadingHTTPServer") as server:
             make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame, port=0,

@@ -1,6 +1,11 @@
 """Schedule opted-in iPhone alerts independently of connected viewers."""
 
 
+import time
+
+from guardian import service_due
+
+
 def eligible_reminder(snapshot):
     current = snapshot()
     status = current.get("print", {})
@@ -24,7 +29,11 @@ def send_current(service, snapshot, stopping):
 
 
 def watch_push(service, snapshot, stopping, *, fleet=None):
+    next_due = 0
     while not stopping.wait(5):
+        check_service = time.monotonic() >= next_due
+        if check_service:
+            next_due = time.monotonic() + 60
         for app in (fleet.members() if fleet else (None,)):
             if stopping.is_set():
                 return
@@ -36,5 +45,7 @@ def watch_push(service, snapshot, stopping, *, fleet=None):
             try:
                 if service is not None:
                     send_current(service, app.remote_snapshot if app else snapshot, stopping)
+                    if check_service and app is not None:
+                        service_due.notify(app.store, app.printer_id, service, stopping)
             except Exception:  # A single unavailable printer must not starve the others.
                 continue

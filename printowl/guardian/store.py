@@ -14,6 +14,7 @@ import sqlite3
 import threading
 
 from print_guardian import timestamp
+from guardian import inventory, service_due
 
 
 SCHEMA = """
@@ -203,7 +204,7 @@ class Store:
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
-            self._conn.executescript(SCHEMA)
+            self._conn.executescript(SCHEMA + inventory.SCHEMA + service_due.SCHEMA)
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
                 columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(maintenance)")}
@@ -263,19 +264,20 @@ class Store:
             return spool_id
 
     def update_spool(self, spool_id, **fields):
-        current = self.get_spool(spool_id)
-        if current is None:
-            return False
-        values = {name: _blank(fields.get(name, current[name])) for name in SPOOL_FIELDS}
-        values["remaining_g"] = _number(fields.get("remaining_g", current["remaining_g"]))
-        if values["remaining_g"] is None:
-            values["remaining_source"] = None
         with self._lock:
+            current = self.get_spool(spool_id)
+            if current is None:
+                return False
+            values = {name: _blank(fields.get(name, current[name])) for name in SPOOL_FIELDS}
+            values["remaining_g"] = _number(fields.get("remaining_g", current["remaining_g"]))
+            if values["remaining_g"] is None:
+                values["remaining_source"] = None
             self._conn.execute(
                 "UPDATE spools SET %s, updated_at = ? WHERE id = ?"
                 % ", ".join("%s = ?" % name for name in SPOOL_FIELDS),
                 [values[name] for name in SPOOL_FIELDS] + [now_iso(), spool_id],
             )
+            self._conn.execute("UPDATE supply_version SET revision=revision+1")
         return True
 
     def get_spool(self, spool_id):
@@ -478,6 +480,8 @@ class Store:
             spool = None if clear_spool else (int(spool_id) if _blank(spool_id) else current["spool_id"])
             if spool is not None and self.get_spool(spool) is None:
                 raise ValueError("unknown spool")
+            if spool != current["spool_id"] and self._one("SELECT id FROM material_runs WHERE job_key=?", (job_key,)):
+                raise ValueError("필라멘트 탭에서 작업과 스풀을 연결하세요.")
             self._conn.execute(
                 "UPDATE jobs SET spool_id = ?, result_note = ?, user_check_note = ?, updated_at = ? WHERE job_key = ?",
                 (

@@ -6,6 +6,8 @@
 
 [![합성 데이터로 시연한 printowl 원격 대시보드와 iPhone 앱](./printowl/assets/portfolio/multiple-printers.png)](./printowl/)
 
+**0.3.0**　[스풀 잔량과 부품별 정비 주기](./printowl/docs/ALWAYS_ON.md#supplies)를 관리합니다. [공개 실사진 검증](./printowl/docs/VISION_EVALUATION.md)에서 엉킴 라벨 9장을 모두 놓쳐 카메라 직접 확인을 안내합니다.
+
 **Python · SQLite · SwiftUI · AppKit · WebKit · Ollama · Tailscale**
 
 [프로젝트와 실기 검증](./printowl/)　·　[상시 서버 설치 및 사용법](./printowl/docs/ALWAYS_ON.md)　·　[여러 대 연결](./printowl/docs/ALWAYS_ON.md#multiple)　·　[그림 가이드 PDF](./printowl/docs/printowl-server-guide.pdf)　·　[English](./printowl/#english)

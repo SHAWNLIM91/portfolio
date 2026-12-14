@@ -112,5 +112,10 @@ class NtfyPush:
             return False
         return self._deliver(incident, slot, _ALERT, current=current)
 
+    def send_maintenance(self, token, *, current):
+        if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{64}", token):
+            raise ValueError("invalid maintenance token")
+        return self._deliver("service-" + token, 1, "정비 시기가 됐습니다. printowl 정비 탭을 확인하세요.", current)
+
     def test(self):
         return self._deliver("test", 0, _TEST)
