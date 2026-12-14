@@ -37,7 +37,8 @@ class TestLocalVision(unittest.TestCase):
     def test_only_the_checked_local_model_gets_an_in_memory_frame(self):
         self.responses.side_effect = [self.respond(LOCAL_MODEL), self.respond(reply("loose_filament", "ok"))]
 
-        result = analyze_frame(JPEG)
+        with patch("guardian.local_vision.platform", "darwin"):
+            result = analyze_frame(JPEG)
 
         self.assertEqual(result["model"], MODEL)
         self.assertEqual(result["finding"], "loose_filament")
@@ -50,6 +51,14 @@ class TestLocalVision(unittest.TestCase):
         body = json.loads(requests[1].args[2])
         self.assertNotIn("tools", body)
         self.assertEqual(base64.b64decode(body["messages"][0]["images"][0]), JPEG)
+
+    def test_windows_waits_longer_for_local_vision_and_honors_an_explicit_timeout(self):
+        for options, expected in (({}, 180), ({"timeout": 75}, 75)):
+            with self.subTest(options=options), patch("guardian.local_vision.platform", "win32"):
+                self.http.reset_mock()
+                self.responses.side_effect = [self.respond(LOCAL_MODEL), self.respond(reply("normal", "ok"))]
+                self.assertEqual(analyze_frame(JPEG, **options)["finding"], "normal")
+                self.http.assert_called_once_with("127.0.0.1", 11434, timeout=expected)
 
     def test_cloud_metadata_redirect_and_bad_frame_do_not_send_image(self):
         result = analyze_frame(b"not a JPEG")

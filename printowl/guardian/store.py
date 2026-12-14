@@ -32,12 +32,23 @@ CREATE TABLE IF NOT EXISTS maintenance (
     part TEXT NOT NULL, kind TEXT NOT NULL, performed_on TEXT NOT NULL,
     performed_time TEXT,
     hours_at REAL, hours_source TEXT, note TEXT, related_incident_id TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS maintenance_registration_requests (
+    request_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, maintenance_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS microsd_checks (
+    device_key TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('read', 'write')),
+    result TEXT NOT NULL CHECK (result IN ('confirmed', 'failed', 'unknown')),
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (device_key, operation)
 );
 CREATE TABLE IF NOT EXISTS hour_baseline (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     hours REAL NOT NULL, as_of TEXT NOT NULL, source TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    observed_seconds REAL NOT NULL DEFAULT 0, observed_until TEXT
 );
 CREATE TABLE IF NOT EXISTS jobs (
     job_key TEXT PRIMARY KEY,
@@ -99,6 +110,7 @@ MAINTENANCE_PARTS = (
     "PTFE 튜브", "필라멘트 커터", "노즐 와이퍼", "빌드 플레이트", "AMS", "microSD", "노즐·핫엔드", "기타",
 )
 MAINTENANCE_KINDS = ("점검", "청소", "교체", "조정", "고장 대응")
+_NO_EXPECTATION = object()
 
 
 def now_iso():
@@ -106,14 +118,14 @@ def now_iso():
 
 
 def maintenance_datetime(entry):
-    return " ".join(value for value in (entry["performed_on"], entry["performed_time"]) if value)
+    return " ".join(value for value in (entry["performed_on"], entry["performed_time"]) if value) or "날짜 미확인"
 
 
 def latest_replacement(entries):
     """Return the last dated replacement, retaining time only when its order is known."""
     replacement = next((entry for entry in entries if entry["kind"] == "교체"), None)
-    if replacement is None:
-        return None
+    if replacement is None or not replacement["performed_on"]:
+        return replacement
     same_day = [entry for entry in entries if entry["kind"] == "교체" and entry["performed_on"] == replacement["performed_on"]]
     if len(same_day) > 1 and any(not entry["performed_time"] for entry in same_day):
         return dict(replacement, performed_time=None, hours_at=None, hours_source=None)
@@ -138,8 +150,41 @@ def _number(value):
     return parsed if parsed == parsed and parsed not in (float("inf"), float("-inf")) else None
 
 
-class SpoolRequestConflict(ValueError):
+def _maintenance_values(fields):
+    values = {name: _blank(fields.get(name)) for name in MAINTENANCE_FIELDS}
+    values["hours_at"] = _number(fields.get("hours_at"))
+    if values["hours_at"] is None:
+        values["hours_source"] = None
+    if not (values["part"] and values["kind"]):
+        raise ValueError("part and kind are required")
+    if values["hours_at"] is not None and values["hours_at"] < 0:
+        raise ValueError("usage hours must be nonnegative")
+    if not values["performed_on"] and (values["hours_at"] is None or values["performed_time"]):
+        raise ValueError("the maintenance date or usage hours are required")
+    if len(values["part"]) > 120 or not values["part"].isprintable():
+        raise ValueError("part name must be printable and at most 120 characters")
+    values["performed_on"] = date.fromisoformat(values["performed_on"]).isoformat() if values["performed_on"] else ""
+    if values["performed_time"]:
+        work_time = time.fromisoformat(values["performed_time"])
+        if work_time.isoformat(timespec="minutes") != values["performed_time"]:
+            raise ValueError("performed_time must use HH:MM")
+    return values
+
+
+class RegistrationRequestConflict(ValueError):
     """A previously saved registration ID was reused with different fields."""
+
+
+class SpoolRequestConflict(RegistrationRequestConflict):
+    """A spool registration ID was reused."""
+
+
+class HourBaselineConflict(ValueError):
+    """The active baseline changed since the editor read it."""
+
+
+class MaintenanceConflict(ValueError):
+    """The maintenance record changed since the editor read it."""
 
 
 class Store:
@@ -155,6 +200,12 @@ class Store:
                 columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(maintenance)")}
                 if "performed_time" not in columns:
                     self._conn.execute("ALTER TABLE maintenance ADD COLUMN performed_time TEXT")
+                if "revision" not in columns:
+                    self._conn.execute("ALTER TABLE maintenance ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+                columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(hour_baseline)")}
+                if "observed_seconds" not in columns:
+                    self._conn.execute("ALTER TABLE hour_baseline ADD COLUMN observed_seconds REAL NOT NULL DEFAULT 0")
+                    self._conn.execute("ALTER TABLE hour_baseline ADD COLUMN observed_until TEXT")
 
     def close(self):
         with self._lock:
@@ -226,19 +277,7 @@ class Store:
 
     # ---- maintenance ---------------------------------------------------
     def add_maintenance(self, **fields):
-        values = {name: _blank(fields.get(name)) for name in MAINTENANCE_FIELDS}
-        values["hours_at"] = _number(fields.get("hours_at"))
-        if values["hours_at"] is None:
-            values["hours_source"] = None
-        if not (values["part"] and values["kind"] and values["performed_on"]):
-            raise ValueError("part, kind and performed_on are required")
-        if len(values["part"]) > 120 or not values["part"].isprintable():
-            raise ValueError("part name must be printable and at most 120 characters")
-        values["performed_on"] = date.fromisoformat(values["performed_on"]).isoformat()
-        if values["performed_time"]:
-            work_time = time.fromisoformat(values["performed_time"])
-            if work_time.isoformat(timespec="minutes") != values["performed_time"]:
-                raise ValueError("performed_time must use HH:MM")
+        values = _maintenance_values(fields)
         with self._lock:
             cursor = self._conn.execute(
                 "INSERT INTO maintenance (%s, created_at) VALUES (%s, ?)"
@@ -247,8 +286,48 @@ class Store:
             )
             return cursor.lastrowid
 
+    def register_remote_maintenance(self, request_id, fields):
+        """Append a maintenance record once, including across client retries."""
+        payload = json.dumps(fields, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            existing = self._one(
+                "SELECT payload_hash, maintenance_id FROM maintenance_registration_requests WHERE request_id = ?",
+                (request_id,),
+            )
+            if existing:
+                if existing["payload_hash"] != payload_hash:
+                    raise RegistrationRequestConflict("registration request ID already used")
+                return existing["maintenance_id"]
+            maintenance_id = self.add_maintenance(**fields)
+            self._conn.execute(
+                "INSERT INTO maintenance_registration_requests (request_id, payload_hash, maintenance_id) VALUES (?, ?, ?)",
+                (request_id, payload_hash, maintenance_id),
+            )
+            return maintenance_id
+
+    def update_maintenance(self, maintenance_id, expected_revision, fields):
+        """Update an existing record without losing fields from another editor."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._one("SELECT * FROM maintenance WHERE id = ?", (maintenance_id,))
+            if current is None:
+                return None
+            values = _maintenance_values({**current, **fields})
+            if all(current[key] == value for key, value in values.items()):
+                return current["revision"]
+            if current["revision"] != expected_revision:
+                raise MaintenanceConflict("maintenance revision changed")
+            self._conn.execute(
+                "UPDATE maintenance SET %s, revision = revision + 1 WHERE id = ?"
+                % ", ".join("%s = ?" % key for key in MAINTENANCE_FIELDS),
+                [values[key] for key in MAINTENANCE_FIELDS] + [maintenance_id],
+            )
+            return current["revision"] + 1
+
     def list_maintenance(self, part=None):
-        order = " ORDER BY performed_on DESC, performed_time DESC, id DESC"
+        order = " ORDER BY performed_on DESC, performed_time DESC, CASE WHEN performed_on = '' THEN hours_at END DESC, id DESC"
         if part:
             return self._rows("SELECT * FROM maintenance WHERE part = ?" + order, (part,))
         return self._rows("SELECT * FROM maintenance" + order)
@@ -259,21 +338,70 @@ class Store:
             parts.setdefault(entry["part"], []).append(entry)
         return parts
 
+    def save_microsd_checks(self, device_key, *, read=None, write=None):
+        """Record user-entered results independently from equipment telemetry."""
+        checks = [(operation, result) for operation, result in (("read", read), ("write", write)) if result]
+        if not device_key or not checks or any(result not in {"confirmed", "failed", "unknown"} for _, result in checks):
+            raise ValueError("invalid microSD verification")
+        with self._lock, self._conn:
+            stamp = now_iso()
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.executemany(
+                "INSERT INTO microsd_checks (device_key, operation, result, recorded_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (device_key, operation) DO UPDATE SET"
+                " result = excluded.result, recorded_at = excluded.recorded_at",
+                [(device_key, operation, result, stamp) for operation, result in checks],
+            )
+
+    def microsd_checks(self, device_key):
+        return self._rows("SELECT operation, result, recorded_at FROM microsd_checks WHERE device_key = ?", (device_key,))
+
     # ---- hour baseline ------------------------------------------------
     def set_hour_baseline(self, hours, as_of, source):
+        return self.save_hour_baseline(hours, as_of, source)["id"]
+
+    def save_hour_baseline(self, hours, as_of, source, *, expected_id=_NO_EXPECTATION):
+        """Record a corrected total as a baseline and restart accumulation from this save."""
         parsed = _number(hours)
         as_of, source = _blank(as_of), _blank(source)
         if parsed is None or parsed < 0 or not as_of or not source:
             raise ValueError("hours, as_of and source are required")
-        with self._lock:
+        if date.fromisoformat(as_of).isoformat() != as_of or len(source) > 120 or not source.isprintable():
+            raise ValueError("invalid baseline date or source")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.hour_baseline()
+            if expected_id is not _NO_EXPECTATION and expected_id != (current["id"] if current else None):
+                if current and (parsed, as_of, source) == (current["hours"], current["as_of"], current["source"]):
+                    return current
+                raise HourBaselineConflict("hour baseline changed")
             cursor = self._conn.execute(
                 "INSERT INTO hour_baseline (hours, as_of, source, created_at) VALUES (?, ?, ?, ?)",
-                (parsed, as_of, source, now_iso()),
+                (parsed, as_of, source, datetime.now(timezone.utc).isoformat()),
             )
-            return cursor.lastrowid
+            return self._one("SELECT * FROM hour_baseline WHERE id = ?", (cursor.lastrowid,))
 
     def hour_baseline(self):
         return self._one("SELECT * FROM hour_baseline ORDER BY id DESC LIMIT 1")
+
+    def record_printing_interval(self, start, end):
+        """Persist only time observed after the current baseline, ignoring overlaps and repeats."""
+        start, end = timestamp(start), timestamp(end)
+        if start is None or end is None or start >= end:
+            return
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            baseline = self.hour_baseline()
+            if not baseline:
+                return
+            bounds = (start, timestamp(baseline["created_at"]), timestamp(baseline["observed_until"]))
+            start = max(point for point in bounds if point is not None)
+            if start >= end:
+                return
+            self._conn.execute(
+                "UPDATE hour_baseline SET observed_seconds = observed_seconds + ?, observed_until = ? WHERE id = ?",
+                ((end - start).total_seconds(), end.isoformat(), baseline["id"]),
+            )
 
     # ---- jobs -------------------------------------------------------------
     def upsert_job(self, job_key, *, source, device_id=None, job_id=None, scenario=None,

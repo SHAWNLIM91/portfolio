@@ -7,18 +7,24 @@ iOS 17 이상용 SwiftUI 모니터입니다. printowl 서버가 보내는 출력
 1. Mac에서 [Printowl.xcodeproj](Printowl.xcodeproj)를 Xcode로 엽니다.
 2. `Printowl` 타깃의 **Signing & Capabilities**에서 본인의 Team을 고릅니다. Xcode에서 기본 Bundle Identifier가 이미 사용 중이라고 안내하면 고유한 값으로 변경합니다.
 3. Mac과 신뢰 관계를 맺은 iPhone에서 Developer Mode를 켭니다. Xcode의 실행 대상에서 iPhone을 선택하고 Run을 눌러 앱을 설치합니다. [Apple의 기기 실행 절차](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices)
-4. iPhone에서 Mac과 같은 비공개 Tailscale 네트워크에 연결합니다. printowl **설정**에 Mac에서 구성한 Serve 주소를 입력합니다. 기본 HTTPS 포트와 `:8443`을 지원합니다.
+4. iPhone에서 집 PC와 동일한 소유자 계정으로 Tailscale을 연결합니다. printowl **설정 → Tailscale HTTPS 주소**에 [집 서버의 Serve 주소](../docs/ALWAYS_ON.md#clients)를 입력하고 **주소 저장**을 누릅니다. 기본 HTTPS 포트와 `:8443`을 지원합니다.
 5. 연결 후 출력 상태와 카메라의 각 마지막 수신 시각을 확인합니다. **앱을 보고 있을 때 시스템 알림**을 켜면 앱을 열어 둔 동안 경고 배너와 소리를 받을 수 있습니다.
 
 ## 잠금 화면 알림
 
-Xcode에서 Push Notifications 권한이 있는 팀을 고르고 **Signing & Capabilities → Push Notifications**를 활성화해 iPhone 앱을 서명합니다. Personal Team 무료 개발용 서명으로는 `aps-environment`를 부여할 수 없습니다. [Apple 지원 역량](https://developer.apple.com/help/account/reference/supported-capabilities-ios) · [APNs 서명 권한](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
+무료 ntfy 앱으로 [잠금 화면 알림을 설정하고 시험](../docs/ALWAYS_ON.md#alerts)할 수 있습니다. 이때 기본 `Printowl` 스킴을 사용합니다. printowl에서 같은 경고를 정상으로 표시하거나 정비 이력을 편집할 수 있습니다.
 
-Mac 설치본 0.1.13 또는 `.[push]`를 설치한 소스 서버에서 DB 옆 `print_guardian.apns.json`을 구성합니다. 필드는 `team_id`, `key_id`, `topic`, `environment`, `private_key`입니다. `topic`은 실제 서명한 Bundle Identifier이며, 개발용 `aps-environment`에는 `development`를 입력합니다. `private_key`는 같은 폴더에 둔 APNs `.p8` 파일의 이름입니다. 설정 파일과 키 파일은 서버 계정만 읽게 합니다. [Apple 토큰 인증 안내](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)
+### 선택 사항 · 네이티브 APNs
+
+네이티브 APNs 알림과 단말 수신 기록에는 유료 Apple Developer Program의 Push Notifications와 App Groups 권한이 필요합니다. Xcode에서 `PrintowlPush` 스킴을 선택하고 `PrintowlPush`와 `PrintowlNotificationService` 타깃의 서명 팀을 같은 개발팀으로 설정합니다. [Apple 지원 역량](https://developer.apple.com/help/account/reference/supported-capabilities-ios) · [APNs 서명 권한](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
+
+[PrintowlPush.xcconfig](Signing/PrintowlPush.xcconfig)의 앱 Bundle Identifier와 App Group을 개발팀에 등록한 값으로 설정합니다. 확장 Bundle Identifier는 앱 식별자에 `.NotificationService`를 붙인 값입니다. 두 App ID에 같은 App Group을 연결하고 `PrintowlPush` 앱 ID에서 Push Notifications를 활성화합니다.
+
+APNs를 지원하는 printowl 설치본 또는 `.[push]`를 설치한 소스 서버에서 DB 옆 `print_guardian.apns.json`을 구성합니다. 필드는 `team_id`, `key_id`, `topic`, `environment`, `private_key`입니다. `topic`은 `PrintowlPush`의 실제 Bundle Identifier입니다. Debug 서명에는 `development`, 배포용 Release 서명에는 `production`을 사용합니다. `private_key`는 같은 폴더에 둔 APNs `.p8` 파일의 이름입니다. 설정 파일과 키 파일은 서버 계정만 읽게 합니다. [Apple 토큰 인증 안내](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)
 
 서버를 열고 iPhone printowl 설정에서 잠금 화면 알림을 허용합니다. **테스트 알림**을 누른 뒤 화면을 잠그면 서버가 약 7초 뒤 발송을 시도합니다. 실제 출력 경고는 등록한 서버의 카메라와 Vision에 최신 반복 판독이 있을 때 전송됩니다. 항상 켜 두는 부트캠프를 쓴다면 부트캠프 서버를 업데이트하고 그 서버의 주소에 등록합니다.
 
-Mac에서 printowl과 Tailscale Serve가 동작 중이어야 합니다. 주소에는 `https://mac-name.tailnet-name.ts.net`처럼 호스트 또는 지원 포트까지만 넣습니다.
+알림 확장은 실제 경고가 제공한 수신 토큰을 설정에 선택한 Tailscale 서버에 전송합니다. 단말에서 선택한 서버와 알림을 등록한 서버가 일치해야 수신 기록을 남길 수 있습니다. 서버에 도달하지 못해도 iOS는 받은 알림 내용을 표시합니다. 주소에는 `https://mac-name.tailnet-name.ts.net`처럼 호스트 또는 지원 포트까지만 넣습니다.
 
 ## 개발 빌드
 
@@ -27,6 +33,9 @@ xcodebuild -project ios/Printowl.xcodeproj -scheme Printowl \
   -configuration Debug -destination 'generic/platform=iOS Simulator' \
   CODE_SIGNING_ALLOWED=NO build
 xcodebuild -project ios/Printowl.xcodeproj -scheme Printowl \
+  -configuration Release -destination 'generic/platform=iOS' \
+  CODE_SIGNING_ALLOWED=NO build
+xcodebuild -project ios/Printowl.xcodeproj -scheme PrintowlPush \
   -configuration Release -destination 'generic/platform=iOS' \
   CODE_SIGNING_ALLOWED=NO build
 ```

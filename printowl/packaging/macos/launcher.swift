@@ -1,9 +1,44 @@
 import AppKit
 import WebKit
 
+private enum RemoteDashboard {
+    static let preferenceKey = "PrintowlRemoteDashboardURL"
+
+    static func address(_ value: String) -> URL? {
+        let input = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = #"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"#
+        let pattern = #"^https://\#(label)\.\#(label)\.ts\.net(?::(?:443|8443))?/?\z"#
+        guard input.utf8.allSatisfy({ $0 < 128 }),
+              input.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil,
+              var components = URLComponents(string: input.lowercased()) else { return nil }
+        if components.port == 443 { components.port = nil }
+        components.path = "/"
+        return components.url
+    }
+
+    static func configure(_ arguments: [String]) -> Bool {
+        switch arguments.first {
+        case "--set-remote-dashboard":
+            guard arguments.count == 2, let url = address(arguments[1]) else {
+                let message = "장비와 tailnet 이름이 포함된 .ts.net HTTPS 주소를 입력하세요. 지원 포트는 443과 8443입니다.\n"
+                FileHandle.standardError.write(Data(message.utf8))
+                exit(EXIT_FAILURE)
+            }
+            UserDefaults.standard.set(url.absoluteString, forKey: preferenceKey)
+        case "--use-local-dashboard":
+            guard arguments.count == 1 else { exit(EXIT_FAILURE) }
+            UserDefaults.standard.removeObject(forKey: preferenceKey)
+        default:
+            return false
+        }
+        return true
+    }
+}
+
 @main
 struct PrintowlLauncher {
     static func main() {
+        if RemoteDashboard.configure(Array(CommandLine.arguments.dropFirst())) { return }
         let application = NSApplication.shared
         let launcher = Launcher()
         application.setActivationPolicy(.regular)
@@ -17,10 +52,13 @@ struct PrintowlLauncher {
 private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidation, WKNavigationDelegate {
     private let status = NSTextField(labelWithString: "로컬 대시보드를 시작하고 있습니다.")
     private let notice = NSTextField(wrappingLabelWithString: "")
+    private let remoteAddress = UserDefaults.standard.string(forKey: RemoteDashboard.preferenceKey)
+    private var isRemote: Bool { remoteAddress != nil }
     private lazy var noticeBar = NSStackView(views: [notice])
     private lazy var webView: WKWebView = {
         let configuration = WKWebViewConfiguration()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        if isRemote { configuration.websiteDataStore = .nonPersistent() }
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
         view.allowsBackForwardNavigationGestures = true
@@ -49,7 +87,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
             backing: .buffered,
             defer: false
         )
-        window.title = "printowl"
+        window.title = isRemote ? "printowl · 원격 모니터" : "printowl"
         window.contentMinSize = NSSize(width: 370, height: 440)
         window.appearance = NSAppearance(named: .darkAqua)
         window.isReleasedWhenClosed = false
@@ -58,7 +96,16 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
         window.makeKeyAndOrderFront(nil)
         self.window = window
         NSApp.activate(ignoringOtherApps: true)
-        startBackend()
+        if let remoteAddress = remoteAddress {
+            guard let address = RemoteDashboard.address(remoteAddress) else {
+                showStatus("원격 주소가 올바르지 않습니다. 연결 메뉴에서 주소를 다시 설정해 주세요.")
+                return
+            }
+            dashboard = address
+            reloadDashboard()
+        } else {
+            startBackend()
+        }
     }
 
     private func configureMenus() {
@@ -85,7 +132,42 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let viewItem = NSMenuItem()
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
+
+        let connectionMenu = NSMenu(title: "연결")
+        connectionMenu.addItem(withTitle: "원격 모니터 설정…", action: #selector(configureRemoteDashboard), keyEquivalent: "").target = self
+        connectionMenu.addItem(withTitle: "로컬 대시보드 사용", action: #selector(useLocalDashboard), keyEquivalent: "").target = self
+        let connectionItem = NSMenuItem()
+        connectionItem.submenu = connectionMenu
+        mainMenu.addItem(connectionItem)
+
         NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func configureRemoteDashboard() {
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        field.stringValue = UserDefaults.standard.string(forKey: RemoteDashboard.preferenceKey) ?? ""
+        field.placeholderString = "https://device.tailnet.ts.net:8443"
+        let alert = NSAlert()
+        alert.messageText = "원격 모니터 주소"
+        alert.informativeText = "Tailscale Serve의 전체 HTTPS 주소를 입력하세요."
+        alert.accessoryView = field
+        alert.addButton(withTitle: "저장")
+        alert.addButton(withTitle: "취소")
+        alert.window.initialFirstResponder = field
+        while alert.runModal() == .alertFirstButtonReturn {
+            guard let url = RemoteDashboard.address(field.stringValue) else {
+                alert.informativeText = "장비와 tailnet 이름이 포함된 .ts.net HTTPS 주소를 입력하세요. 지원 포트는 443과 8443입니다."
+                continue
+            }
+            UserDefaults.standard.set(url.absoluteString, forKey: RemoteDashboard.preferenceKey)
+            showNotice("원격 주소를 저장했습니다. 앱을 다시 열면 원격 모니터가 표시됩니다.")
+            return
+        }
+    }
+
+    @objc private func useLocalDashboard() {
+        UserDefaults.standard.removeObject(forKey: RemoteDashboard.preferenceKey)
+        showNotice("앱을 다시 열면 로컬 대시보드가 표시됩니다.")
     }
 
     private func makeContentView() -> NSView {
@@ -247,8 +329,14 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
     @objc private func reloadDashboard() {
         guard let dashboard = dashboard else { return }
-        if webView.isHidden { showStatus("대시보드를 불러오고 있습니다.") }
+        if webView.isHidden {
+            showStatus(isRemote ? "원격 모니터에 연결하고 있습니다." : "대시보드를 불러오고 있습니다.")
+        }
         if isDashboardURL(webView.url), webView.reload() != nil { return }
+        if isRemote {
+            webView.load(URLRequest(url: dashboard))
+            return
+        }
         var url = URLComponents(url: dashboard, resolvingAgainstBaseURL: false)
         url?.queryItems = [URLQueryItem(name: "view", value: "print")]
         webView.load(URLRequest(url: url?.url ?? dashboard))
@@ -262,14 +350,17 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
         case #selector(reloadDashboard): return dashboard != nil
         case #selector(goBack): return !webView.isHidden && webView.canGoBack
         case #selector(goForward): return !webView.isHidden && webView.canGoForward
+        case #selector(useLocalDashboard): return UserDefaults.standard.object(forKey: RemoteDashboard.preferenceKey) != nil
         default: return true
         }
     }
 
     private func isDashboardURL(_ url: URL?) -> Bool {
-        guard let url = url, let dashboard = dashboard else { return false }
-        return url.scheme == dashboard.scheme && url.host == dashboard.host && url.port == dashboard.port
-            && url.user == nil && url.password == nil
+        guard let url = url, let dashboard = dashboard,
+              url.scheme?.lowercased() == dashboard.scheme,
+              url.host?.lowercased() == dashboard.host, url.user == nil, url.password == nil else { return false }
+        if isRemote { return (url.port ?? 443) == (dashboard.port ?? 443) }
+        return url.port == dashboard.port
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -290,14 +381,29 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
             return
         }
         decisionHandler(.cancel)
-        if userLink && url.absoluteString == "https://open-meteo.com/en/docs" {
+        if isRemote && !userLink && action.targetFrame?.isMainFrame == true {
+            showStatus("원격 모니터가 설정된 주소에서 응답하지 않습니다. 연결 메뉴에서 주소를 확인해 주세요.")
+        } else if !isRemote && userLink && url.absoluteString == "https://open-meteo.com/en/docs" {
             NSWorkspace.shared.open(url)
         }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        decisionHandler(response.isForMainFrame && isDashboardURL(response.response.url) ? .allow : .cancel)
+        guard response.isForMainFrame, isDashboardURL(response.response.url) else {
+            decisionHandler(.cancel)
+            return
+        }
+        if isRemote, let http = response.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            decisionHandler(.cancel)
+            if http.statusCode == 403 {
+                showStatus("원격 모니터의 접근 권한을 확인해 주세요. Tailscale에 같은 계정으로 연결한 뒤 ⌘R을 누르세요.")
+            } else {
+                showStatus("원격 모니터가 응답하지 않습니다. (HTTP \(http.statusCode)) ⌘R로 다시 시도해 주세요.")
+            }
+            return
+        }
+        decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -318,8 +424,12 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let failure = error as NSError
         if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
         // A denied navigation can report WebKitErrorFrameLoadInterruptedByPolicyChange.
-        if failure.domain == "WebKitErrorDomain" && failure.code == 102 && !webView.isHidden { return }
-        if dashboard != nil { showStatus("대시보드를 불러올 수 없습니다. ⌘R로 다시 시도해 주세요.") }
+        if failure.domain == "WebKitErrorDomain" && failure.code == 102 && (isRemote || !webView.isHidden) { return }
+        if dashboard != nil {
+            showStatus(isRemote
+                       ? "원격 모니터에 연결할 수 없습니다. Tailscale과 서버 상태를 확인한 뒤 ⌘R을 누르세요."
+                       : "대시보드를 불러올 수 없습니다. ⌘R로 다시 시도해 주세요.")
+        }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

@@ -7,15 +7,36 @@
 		A20000000000000000000001 = {isa = PBXBuildFile; fileRef = A10000000000000000000001; };
 		A20000000000000000000002 = {isa = PBXBuildFile; fileRef = A10000000000000000000002; };
 		A20000000000000000000003 = {isa = PBXBuildFile; fileRef = A10000000000000000000003; };
+		A20000000000000000000004 = {isa = PBXBuildFile; fileRef = A10000000000000000000005; };
+		A20000000000000000000005 = {isa = PBXBuildFile; fileRef = A10000000000000000000006; };
+		A20000000000000000000006 = {isa = PBXBuildFile; fileRef = A10000000000000000000001; };
+		A20000000000000000000007 = {isa = PBXBuildFile; fileRef = A10000000000000000000002; };
+		A20000000000000000000008 = {isa = PBXBuildFile; fileRef = A10000000000000000000005; };
+		A20000000000000000000009 = {isa = PBXBuildFile; fileRef = A10000000000000000000006; };
+		A2000000000000000000000A = {isa = PBXBuildFile; fileRef = A10000000000000000000003; };
+		A2000000000000000000000B = {isa = PBXBuildFile; fileRef = A10000000000000000000007; };
+		A2000000000000000000000C = {isa = PBXBuildFile; fileRef = A10000000000000000000005; };
+		A2000000000000000000000D = {isa = PBXBuildFile; fileRef = A10000000000000000000006; };
+		A2000000000000000000000E = {isa = PBXBuildFile; fileRef = A10000000000000000000009; settings = {ATTRIBUTES = (RemoveHeadersOnCopy); }; };
 
 		A10000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrintowlApp.swift; sourceTree = "<group>"; };
 		A10000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Monitor.swift; sourceTree = "<group>"; };
 		A10000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000000000000000000004 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Printowl.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitorEndpoint.swift; sourceTree = "<group>"; };
+		A10000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushReceipt.swift; sourceTree = "<group>"; };
+		A10000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
+		A10000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A10000000000000000000009 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PrintowlNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1000000000000000000000A = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PrintowlPush.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1000000000000000000000B = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = PrintowlPush.xcconfig; sourceTree = "<group>"; };
+		A1000000000000000000000C = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PrintowlPush.entitlements; sourceTree = "<group>"; };
+		A1000000000000000000000D = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PrintowlNotificationService.entitlements; sourceTree = "<group>"; };
+		A1000000000000000000000E = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "PrintowlPush-Info.plist"; sourceTree = "<group>"; };
 
 		A30000000000000000000001 = {
 			isa = PBXGroup;
-			children = (A30000000000000000000002, A30000000000000000000003);
+			children = (A30000000000000000000002, A30000000000000000000004, A30000000000000000000005, A30000000000000000000006, A30000000000000000000003);
 			sourceTree = "<group>";
 		};
 		A30000000000000000000002 = {
@@ -26,14 +47,38 @@
 		};
 		A30000000000000000000003 = {
 			isa = PBXGroup;
-			children = (A10000000000000000000004);
+			children = (A10000000000000000000004, A1000000000000000000000A, A10000000000000000000009);
 			name = Products;
 			sourceTree = "<group>";
 		};
+		A30000000000000000000004 = {
+			isa = PBXGroup;
+			children = (A10000000000000000000005, A10000000000000000000006);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		A30000000000000000000005 = {
+			isa = PBXGroup;
+			children = (A10000000000000000000007, A10000000000000000000008);
+			path = PrintowlNotificationService;
+			sourceTree = "<group>";
+		};
+		A30000000000000000000006 = {
+			isa = PBXGroup;
+			children = (A1000000000000000000000B, A1000000000000000000000C, A1000000000000000000000D, A1000000000000000000000E);
+			path = Signing;
+			sourceTree = "<group>";
+		};
 
-		A40000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A20000000000000000000001, A20000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
+		A40000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A20000000000000000000001, A20000000000000000000002, A20000000000000000000004, A20000000000000000000005); runOnlyForDeploymentPostprocessing = 0; };
 		A40000000000000000000002 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		A40000000000000000000003 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A20000000000000000000003); runOnlyForDeploymentPostprocessing = 0; };
+		A40000000000000000000004 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A20000000000000000000006, A20000000000000000000007, A20000000000000000000008, A20000000000000000000009); runOnlyForDeploymentPostprocessing = 0; };
+		A40000000000000000000005 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A40000000000000000000006 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A2000000000000000000000A); runOnlyForDeploymentPostprocessing = 0; };
+		A40000000000000000000007 = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = (A2000000000000000000000E); name = "Embed App Extensions"; runOnlyForDeploymentPostprocessing = 0; };
+		A40000000000000000000008 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A2000000000000000000000B, A2000000000000000000000C, A2000000000000000000000D); runOnlyForDeploymentPostprocessing = 0; };
+		A40000000000000000000009 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 
 		A50000000000000000000001 = {
 			isa = PBXNativeTarget;
@@ -61,8 +106,32 @@
 			productRefGroup = A30000000000000000000003;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (A50000000000000000000001);
+			targets = (A50000000000000000000001, A50000000000000000000003, A50000000000000000000004);
 		};
+		A50000000000000000000003 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A70000000000000000000003;
+			buildPhases = (A40000000000000000000004, A40000000000000000000005, A40000000000000000000006, A40000000000000000000007);
+			buildRules = ();
+			dependencies = (A90000000000000000000001);
+			name = PrintowlPush;
+			productName = PrintowlPush;
+			productReference = A1000000000000000000000A;
+			productType = "com.apple.product-type.application";
+		};
+		A50000000000000000000004 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A70000000000000000000004;
+			buildPhases = (A40000000000000000000008, A40000000000000000000009);
+			buildRules = ();
+			dependencies = ();
+			name = PrintowlNotificationService;
+			productName = PrintowlNotificationService;
+			productReference = A10000000000000000000009;
+			productType = "com.apple.product-type.app-extension";
+		};
+		A80000000000000000000001 = {isa = PBXContainerItemProxy; containerPortal = A50000000000000000000002; proxyType = 1; remoteGlobalIDString = A50000000000000000000004; remoteInfo = PrintowlNotificationService; };
+		A90000000000000000000001 = {isa = PBXTargetDependency; target = A50000000000000000000004; targetProxy = A80000000000000000000001; };
 
 		A60000000000000000000001 = {
 			isa = XCBuildConfiguration;
@@ -92,14 +161,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = printowl;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = local.printowl.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -112,14 +181,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = printowl;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = local.printowl.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -127,8 +196,88 @@
 			};
 			name = Release;
 		};
+		A60000000000000000000005 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A1000000000000000000000B;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Signing/PrintowlPush.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Signing/PrintowlPush-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = printowl;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				PRINTOWL_APNS_ENVIRONMENT = development;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PRINTOWL_APP_BUNDLE_IDENTIFIER)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A60000000000000000000006 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A1000000000000000000000B;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Signing/PrintowlPush.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Signing/PrintowlPush-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = printowl;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				PRINTOWL_APNS_ENVIRONMENT = production;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PRINTOWL_APP_BUNDLE_IDENTIFIER)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		A60000000000000000000007 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A1000000000000000000000B;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Signing/PrintowlNotificationService.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = PrintowlNotificationService/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks");
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PRINTOWL_APP_BUNDLE_IDENTIFIER).NotificationService";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A60000000000000000000008 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A1000000000000000000000B;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Signing/PrintowlNotificationService.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = PrintowlNotificationService/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks");
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PRINTOWL_APP_BUNDLE_IDENTIFIER).NotificationService";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
 		A70000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (A60000000000000000000001, A60000000000000000000002); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		A70000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A60000000000000000000003, A60000000000000000000004); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A70000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (A60000000000000000000005, A60000000000000000000006); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A70000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (A60000000000000000000007, A60000000000000000000008); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 	};
 	rootObject = A50000000000000000000002;
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import errno
 import html
+from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -21,7 +22,7 @@ from guardian.dashboard_observation import (CAMERA_POLL_SCRIPT, OBSERVATION_CSS,
                                             weather_metadata, weather_readings, weather_settings)
 from guardian.dashboard_overview import overview_alert, render_overview
 from guardian.dashboard_print import PRINT_CSS, print_camera, render_print_status
-from guardian.dashboard_sdcard import render_storage_card
+from guardian.dashboard_sdcard import render_manual_storage_card, render_storage_card
 from guardian.dashboard_setup import PRINTER_SETUP_CSS, printer_diagnostics, printer_settings
 from guardian.dashboard_style import CSS
 from guardian.live_input import normalize_live_document
@@ -32,7 +33,9 @@ from guardian.job_months import by_month, job_time, month_label, select_month
 from guardian.mobile_views import mobile_view, storage_history, storage_status
 from guardian.printer_setup import PrinterSetup, PrinterSetupError
 from guardian.scenarios import CATALOGUE, load_scenario
-from guardian.store import MAINTENANCE_KINDS, MAINTENANCE_PARTS, Store, latest_replacement, maintenance_datetime
+from guardian.store import (
+    MAINTENANCE_KINDS, MAINTENANCE_PARTS, HourBaselineConflict, Store, latest_replacement, maintenance_datetime,
+)
 from guardian.studio import StudioLauncher
 from guardian.vision_review import review_status
 from guardian.weather import WeatherService
@@ -71,7 +74,7 @@ SOURCE = {"mock": "모의", "replay": "재생", "live": "Live(정규화 입력)"
 # POST paths that must carry a same-origin ``Origin`` header (not just "absent or equal").
 SAME_ORIGIN_REQUIRED = {
     "/studio/open", "/camera/vision", "/weather/location", "/weather/clear", "/weather/record",
-    "/printer/register", "/printer/retry", "/printer/remove",
+    "/printer/register", "/printer/retry", "/printer/remove", "/microsd/checks",
 }
 TRANSPORT = {"accepted": "통신 수락", "failed": "전송 실패", "unknown": "전송 결과 미확인", None: "미전송"}
 VERIFICATION = {"paused_observed": "일시정지 관측 · 검증 완료", "unknown": "결과 미확인", "failed": "실패", None: "—"}
@@ -266,6 +269,8 @@ class App:
         self._vision_lock = Lock()
         self._vision_review_lock = Lock()
         self._vision_result = None
+        self.push_sends = None
+        self.push_delivery = None
         self.auto_vision = AutoVision(self._vision_sample, self._record_vision_alert, analyze=self._analyze_automatically)
 
     def _connections(self):
@@ -335,12 +340,29 @@ class App:
             "state": auto.get("state", "waiting"), "observation": auto.get("observation"),
             "received_at": auto.get("received_at"),
             "alert": {key: alert.get(key) for key in ("id", "title", "detail", "received_at", "reviewed_normal",
-                                                     "reminder_number", "pause_ready")} if alert else None,
+                                                     "reminder_number", "pause_ready", "sent_reminders", "delivered_reminders",
+                                                     "pause_blockers")} if alert else None,
         }}
+
+    @staticmethod
+    def _vision_notification_slots(get_slots, incident_id):
+        if get_slots is not None:
+            try:
+                return get_slots(incident_id)
+            except (OSError, sqlite3.Error):
+                pass
+        return ()
 
     def remote_view(self, section, month=None, page=1):
         state = self._lan_state(read_only=True) if section in {"dashboard", "preflight", "jobs"} else None
-        return mobile_view(section, store=self.store, state=state, weather=self.weather.snapshot, month=month, page=page)
+        device_key = self._microsd_device_key() if section == "preflight" else None
+        checks = self.store.microsd_checks(device_key) if device_key else None
+        return mobile_view(section, store=self.store, state=state, weather=self.weather.snapshot, month=month, page=page,
+                           microsd_checks=checks)
+
+    def _microsd_device_key(self):
+        link = self.link
+        return sha256(link.config.serial.upper().encode("ascii")).hexdigest() if link else None
 
     def remote_frame(self, frame_id):
         camera = self.camera
@@ -444,7 +466,12 @@ class App:
                 and base.get("camera_link", {}).get("fresh")):
             if auto["job_key"] == result["job_key"] or auto["job_key"] is None:
                 incident, normal = self._latest_vision_review(result["events"])
-                alert = review_status(incident, normal, auto, at=at, window=self.auto_vision.window) if incident else None
+                alert = None
+                if incident:
+                    sent = self._vision_notification_slots(self.push_sends, incident["incident_id"])
+                    delivered = self._vision_notification_slots(self.push_delivery, incident["incident_id"])
+                    alert = review_status(incident, normal, auto, at=at, window=self.auto_vision.window,
+                                          sent=sent, delivered=delivered)
                 result["auto_vision"] = dict(auto, alert=alert or auto["alert"])
         result["notes"] = ["P1S LAN 보고와 로컬 카메라를 사용하는 알림 전용 모드입니다."]
         return result
@@ -581,13 +608,15 @@ class App:
         if scenario == "lan" and self._poll_status(scenario):
             storage = ("<div id='dashboard-live' data-refresh='/ui/storage'>" + storage + "</div>"
                        "<p class='banner' role='status' id='refresh-feedback' hidden>장비 관측 화면 갱신 지연</p>")
+        device_key = self._microsd_device_key() if scenario == "lan" else None
+        checks = render_manual_storage_card(self.store.microsd_checks(device_key), device_key, context) if device_key else ""
         record = storage_history(self.store)
         rows = "".join("<dt>%s</dt><dd>%s</dd>" % (e(row["label"]), e(row["value"])) for row in record["rows"])
         notes = "".join("<p class='note'>%s</p>" % e(note) for note in record["notes"])
         log = ("<section><h2>%s</h2>%s%s<p><a href='%s'>정비 기록 열기</a></p></section>" % (
             e(record["title"]), "<dl class='kv'>" + rows + "</dl>" if rows else "", notes,
             e(view_url(scenario, auto_pause, "maintenance") + "#maintenance-records")))
-        return "<div class='view-grid'>" + storage + weather + log + "</div>"
+        return "<div class='view-grid'>" + storage + checks + weather + log + "</div>"
 
     def _print_view(self, state, auto_pause):
         scenario = state["scenario"]
@@ -897,13 +926,21 @@ class App:
 
     def _hours(self, scenario, auto_pause):
         base = self.store.hour_baseline()
-        current = ("<p><strong>%s시간</strong> · 기준일 %s · 출처: %s</p>" % (e(num(base["hours"])), e(base["as_of"]), e(base["source"]))
-                   if base else "<p>Unknown · 기준값 미등록. 약 625시간은 제보된 후보값이며 기준일과 출처를 확인하기 전까지 표시하지 않습니다.</p>")
-        return ("<section><h2>누적 사용시간(수동 기준값)</h2>%s"
+        observed = base["observed_seconds"] / 3600 if base else 0
+        total = base["hours"] + observed if base else None
+        current = ("<p><strong>%.2f시간</strong> · 기준값 %s시간 · 기준일 %s · 출처 %s</p><p>기준 저장 후 관측 %.2f시간</p>"
+                   % (total, e(num(base["hours"])), e(base["as_of"]), e(base["source"]), observed)
+                   if base else "<p>기록된 누적시간 기준값이 없습니다.</p>")
+        return ("<section><h2>장비 사용시간</h2>%s"
                 "<form class='inline' method='post' action='/hours'><input type='hidden' name='scenario' value='%s'><input type='hidden' name='auto_pause' value='%s'>"
-                "<label>시간<input name='hours' type='number' step='0.1' min='0' required></label><label>기준일<input name='as_of' type='date' required></label>"
-                "<label>출처<input name='source' required placeholder='예: 장비 화면 확인'></label><div><button type='submit'>기준값 등록</button></div></form>"
-                "<p class='note'>장비 누적값·수동 기준값·로컬 관측 구간은 합산하지 않습니다.</p></section>") % (current, e(scenario), "on" if auto_pause else "off")
+                "<input type='hidden' name='expected_id' value='%s'>"
+                "<label>현재 누적시간<input name='hours' type='number' step='any' min='0' value='%s' required></label>"
+                "<label>기준일<input name='as_of' type='date' value='%s' required></label>"
+                "<label>출처<input name='source' value='%s' maxlength='120' required></label><div><button type='submit'>%s</button></div></form>"
+                "<p class='note'>저장한 현재 누적시간에 이후 연속으로 확인된 출력 시간만 더합니다.</p></section>") % (
+                    current, e(scenario), "on" if auto_pause else "off", base["id"] if base else "",
+                    f"{total:.2f}" if base else "", e(base["as_of"]) if base else "", e(base["source"]) if base else "사용자 입력",
+                    "현재 누적시간 수정" if base else "현재 누적시간 등록")
 
     def _spools(self, scenario, auto_pause):
         rows = "".join("<tr><td>#%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
@@ -946,10 +983,11 @@ class App:
                 "<form class='inline' method='post' action='/maintenance'>%s"
                 "<label>부품명<input name='part' list='maintenance-parts' maxlength='120' placeholder='기존 부품 선택 또는 새 이름 입력' required>"
                 "<datalist id='maintenance-parts'>%s</datalist></label><label>유형<select name='kind'>%s</select></label>"
-                "<label>작업일<input name='performed_on' type='date' required></label><label>작업 시각<input name='performed_time' type='time'></label>"
+                "<label>작업일<input name='performed_on' type='date'></label><label>작업 시각<input name='performed_time' type='time'></label>"
                 "<label>당시 누적시간<input name='hours_at' type='number' step='0.1' min='0'></label>"
                 "<label>시간 출처<input name='hours_source'></label><label>관련 사건 ID<input name='related_incident_id'></label>"
-                "<label>조치 내용<input name='note'></label><div><button type='submit'>정비 기록 저장</button></div></form></section>") % (
+                "<label>조치 내용<input name='note'></label><div><button type='submit'>정비 기록 저장</button></div></form>"
+                "<p class='note'>작업 날짜를 모르면 당시 누적시간을 입력하세요.</p></section>") % (
                     "".join(groups) or "<p class='note'>정비 기록 없음</p>", hidden, parts, kinds)
 
     def _jobs_list(self, scenario, auto_pause=False, month=None):
@@ -989,7 +1027,16 @@ class App:
         scenario = form.get("scenario", DEFAULT_SCENARIO)
         scenario = scenario if scenario in CATALOGUE else DEFAULT_SCENARIO
         auto = form.get("auto_pause", "off") == "on"
-        if path == "/spools":
+        if path == "/microsd/checks":
+            device_key = self._microsd_device_key()
+            if scenario != "lan" or not device_key or form.get("device_key") != device_key:
+                return view_url("lan", False, "preflight", msg="등록된 프린터의 점검 화면을 다시 열어 주세요.", msg_level="warn")
+            read, write = form.get("read"), form.get("write")
+            if not read and not write:
+                return view_url("lan", False, "preflight", msg="읽기 또는 쓰기 확인 결과를 선택해 주세요.", msg_level="warn") + "#microsd-checks"
+            self.store.save_microsd_checks(device_key, read=read, write=write)
+            return view_url("lan", False, "preflight", msg="microSD 확인 결과를 기록했습니다.") + "#microsd-checks"
+        elif path == "/spools":
             self.store.add_spool(**{k: form.get(k) for k in ("maker", "product", "material", "color", "opened_on",
                                                              "last_dried_on", "storage", "remaining_g", "remaining_source", "note")})
             view, message = "materials", "스풀을 등록했습니다."
@@ -998,8 +1045,14 @@ class App:
                                                                    "note", "related_incident_id")})
             view, message = "maintenance", "정비 기록을 저장했습니다."
         elif path == "/hours":
-            self.store.set_hour_baseline(form.get("hours"), form.get("as_of"), form.get("source"))
-            view, message = "maintenance", "누적 사용시간 기준값을 등록했습니다."
+            expected = form.get("expected_id")
+            try:
+                self.store.save_hour_baseline(form.get("hours"), form.get("as_of"), form.get("source"),
+                                              expected_id=int(expected) if expected else None)
+            except HourBaselineConflict:
+                return view_url(scenario, auto, "maintenance", msg="다른 화면에서 사용시간을 수정했습니다. 최신 값을 확인해 주세요.",
+                                msg_level="warn")
+            view, message = "maintenance", "현재 누적 사용시간을 저장했습니다."
         elif path == "/jobs/annotate":
             self.store.annotate_job(form.get("job_key"), spool_id=form.get("spool_id") or None,
                                     result_note=form.get("result_note", ""), user_check_note=form.get("user_check_note", ""),
@@ -1214,7 +1267,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
 
     store = Store(db_path)
     link = camera = server = setup = remote = remote_thread = app = push_thread = None
-    native_push = None
+    native_push = ntfy_push = None
     push_stopping = Event()
     try:
         link = LiveLink(lan_config, secret, store) if lan_config is not None else None
@@ -1227,6 +1280,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
             from guardian.remote_read import make_remote_server
             from guardian.push_monitor import watch_push
             from guardian.native_push import NativePush
+            from guardian.ntfy_push import NtfyPush
 
             if str(db_path) != ":memory:":
                 try:
@@ -1237,12 +1291,22 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
                         on_notice("잠금 화면 알림을 시작할 수 없습니다. 서버의 APNs 설정을 확인해 주세요.")
                     else:
                         print("잠금 화면 알림을 시작할 수 없습니다.", flush=True)
+                try:
+                    ntfy_push = NtfyPush.from_config(database.with_suffix(".ntfy.json"), database.with_suffix(".ntfy.sqlite3"))
+                except (OSError, ValueError, sqlite3.Error):
+                    if on_notice:
+                        on_notice("ntfy 설정을 확인하세요.")
+                    else:
+                        print("ntfy 설정을 확인하세요.", flush=True)
 
             try:
                 remote = make_remote_server(snapshot=app.remote_snapshot, frame=app.remote_frame, views=app.remote_view,
                                             register_spool=app.store.register_remote_spool,
+                                            save_hours=app.store.save_hour_baseline,
+                                            register_maintenance=app.store.register_remote_maintenance,
+                                            update_maintenance=app.store.update_maintenance,
                                             mark_vision_normal=app.mark_vision_normal,
-                                            native_push=native_push,
+                                            native_push=native_push, ntfy_push=ntfy_push,
                                             **remote_config)
             except (OSError, ValueError) as error:
                 if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
@@ -1256,9 +1320,13 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
             if remote:
                 remote_thread = Thread(target=remote.serve_forever, daemon=True, name="printowl-remote-monitor")
                 remote_thread.start()
-                if native_push is not None:
-                    push_thread = Thread(target=watch_push, args=(native_push, app.remote_snapshot, push_stopping),
-                                         daemon=True, name="printowl-apns")
+                push_service = ntfy_push if ntfy_push is not None else native_push
+                if ntfy_push is None and native_push is not None:
+                    app.push_delivery = native_push.delivered_slots
+                if push_service is not None:
+                    app.push_sends = push_service.sent_slots
+                    push_thread = Thread(target=watch_push, args=(push_service, app.remote_snapshot, push_stopping),
+                                         daemon=True, name="printowl-push")
                     push_thread.start()
         if setup:
             setup.start_saved()

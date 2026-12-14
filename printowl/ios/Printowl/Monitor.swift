@@ -47,11 +47,16 @@ struct ReadOnlySection: Decodable {
     let selectedMonth: String?
     let page: Int?
     let pageCount: Int?
+    let baseline: MaintenanceHourBaseline?
+    let usageHours: MaintenanceUsageHours?
+    let maintenanceRecords: [MaintenanceRecord]?
 
     enum CodingKeys: String, CodingKey {
-        case version, section, cards, months, page
+        case version, section, cards, months, page, baseline
         case selectedMonth = "selected_month"
         case pageCount = "page_count"
+        case usageHours = "usage_hours"
+        case maintenanceRecords = "maintenance_records"
     }
 
     struct Card: Decodable {
@@ -65,6 +70,86 @@ struct ReadOnlySection: Decodable {
     struct Row: Decodable {
         let label: String
         let value: String
+        let recordID: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case label, value
+            case recordID = "record_id"
+        }
+    }
+}
+
+struct MaintenanceHourBaseline: Decodable {
+    let id: Int
+    let hours: Double
+    let asOf: String
+    let source: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, hours, source
+        case asOf = "as_of"
+    }
+}
+
+struct MaintenanceUsageHours: Decodable {
+    let totalHours: Double
+
+    enum CodingKeys: String, CodingKey { case totalHours = "total_hours" }
+}
+
+struct MaintenanceRecord: Decodable, Identifiable {
+    let id: Int
+    let revision: Int
+    let fields: MaintenanceRecordFields
+
+    enum CodingKeys: CodingKey { case id, revision }
+
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        id = try data.decode(Int.self, forKey: .id)
+        revision = try data.decode(Int.self, forKey: .revision)
+        fields = try MaintenanceRecordFields(from: decoder)
+    }
+}
+
+struct MaintenanceRecordFields: Decodable, Equatable {
+    var part = ""
+    var kind = "점검"
+    var performedOn: String?
+    var performedTime: String?
+    var hoursAt: Double?
+    var hoursSource: String?
+    var note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case part, kind, note
+        case performedOn = "performed_on"
+        case performedTime = "performed_time"
+        case hoursAt = "hours_at"
+        case hoursSource = "hours_source"
+    }
+}
+
+private struct MaintenanceRecordChanges: Encodable {
+    let fields: MaintenanceRecordFields
+    let previous: MaintenanceRecordFields?
+
+    func encode(to encoder: Encoder) throws {
+        typealias Key = MaintenanceRecordFields.CodingKeys
+        var values = encoder.container(keyedBy: Key.self)
+        func encode<T: Encodable & Equatable>(_ field: KeyPath<MaintenanceRecordFields, T>, as key: Key) throws {
+            let value = fields[keyPath: field]
+            if previous.map({ $0[keyPath: field] }) != .some(value) {
+                try values.encode(value, forKey: key)
+            }
+        }
+        try encode(\.part, as: .part)
+        try encode(\.kind, as: .kind)
+        try encode(\.performedOn, as: .performedOn)
+        try encode(\.performedTime, as: .performedTime)
+        try encode(\.hoursAt, as: .hoursAt)
+        try encode(\.hoursSource, as: .hoursSource)
+        try encode(\.note, as: .note)
     }
 }
 
@@ -180,6 +265,8 @@ struct VisionAlert: Decodable {
     let receivedAt: String?
     let reviewedNormal: Bool?
     let reminderNumber: Int?
+    let sentReminders: Int?
+    let pauseBlockers: [String]?
 }
 
 struct SpoolFormFields: Encodable, Equatable {
@@ -200,6 +287,8 @@ enum ServerCapability: String, CaseIterable, Identifiable {
     case jobMonths = "job_months"
     case spoolRegistration = "spool_registration"
     case partMaintenance = "part_maintenance"
+    case maintenanceHours = "maintenance_hours"
+    case maintenanceEdit = "maintenance_edit"
     case activeFilament = "active_filament"
     case visionReview = "vision_review"
     case nativePush = "native_push"
@@ -211,6 +300,8 @@ enum ServerCapability: String, CaseIterable, Identifiable {
         case .jobMonths: return "월별 작업 기록"
         case .spoolRegistration: return "iPhone 스풀 등록"
         case .partMaintenance: return "부품별 정비 기록"
+        case .maintenanceHours: return "장비 사용시간 수정"
+        case .maintenanceEdit: return "정비 내역 등록·수정"
         case .activeFilament: return "공급 슬롯·출력 설정"
         case .visionReview: return "경고 정상 확인"
         case .nativePush: return "잠금 화면 알림"
@@ -275,45 +366,7 @@ enum AppBuild {
     }
 }
 
-struct MonitorEndpoint {
-    private let base: URLComponents
-
-    init?(_ value: String) {
-        let address = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var components = URLComponents(string: address),
-              let host = components.host?.lowercased(),
-              let scheme = components.scheme?.lowercased(),
-              components.user == nil, components.password == nil,
-              components.query == nil, components.fragment == nil,
-              components.percentEncodedPath.isEmpty || components.percentEncodedPath == "/",
-              components.port.map({ (1...65_535).contains($0) }) != false,
-              components.url != nil else { return nil }
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        let privateHTTPS = scheme == "https" && host.hasSuffix(".ts.net") && labels.count == 4
-            && components.port.map({ $0 == 443 || $0 == 8443 }) != false
-            && labels.allSatisfy { label in
-                (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-"
-                    && label.utf8.allSatisfy {
-                        (97...122).contains($0) || (48...57).contains($0) || $0 == 45
-                    }
-            }
-#if DEBUG && targetEnvironment(simulator)
-        let simulatorLoopback = scheme == "http" && (host == "127.0.0.1" || host == "localhost")
-#else
-        let simulatorLoopback = false
-#endif
-        guard privateHTTPS || simulatorLoopback else { return nil }
-        components.scheme = scheme
-        components.host = host
-        if scheme == "https", components.port == 443 { components.port = nil }
-        components.path = ""
-        base = components
-    }
-
-    var address: String { base.string ?? "" }
-
-    var host: String { base.host ?? "" }
-
+extension MonitorEndpoint {
     func versionURL() throws -> URL {
         try url(path: "/api/v1/version")
     }
@@ -338,40 +391,22 @@ struct MonitorEndpoint {
 
     func spoolURL() throws -> URL { try url(path: "/api/v1/spools") }
 
+    func maintenanceHoursURL() throws -> URL { try url(path: "/api/v1/maintenance/hours") }
+
+    func maintenanceRecordsURL(editing: Bool) throws -> URL {
+        try url(path: editing ? "/api/v1/maintenance/records/edit" : "/api/v1/maintenance/records")
+    }
+
     func reviewURL() throws -> URL { try url(path: "/api/v1/vision/normal") }
 
     func nativePushURL(_ action: NativePushAction) throws -> URL {
         try url(path: "/api/v1/apns/\(action.rawValue)")
     }
 
-    private func url(path: String, query: [URLQueryItem]? = nil) throws -> URL {
-        var components = base
-        components.path = path
-        components.queryItems = query
-        guard let url = components.url else { throw MonitorError.invalidResponse }
-        return url
-    }
 }
 
 enum NativePushAction: String, Equatable {
     case status, register, unregister, test
-}
-
-enum MonitorError: Error {
-    case invalidResponse
-    case httpStatus(Int)
-}
-
-private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
 }
 
 @MainActor
@@ -522,6 +557,60 @@ final class PrinterMonitor: ObservableObject {
             url: endpoint.spoolURL(), origin: endpoint.address
         )
         guard try JSONDecoder().decode(Receipt.self, from: data).spool_id > 0 else {
+            throw MonitorError.invalidResponse
+        }
+    }
+
+    func saveMaintenanceHours(_ hours: Double, asOf: String, source: String, expectedID: Int?,
+                              endpoint: MonitorEndpoint) async throws {
+        struct Submission: Encodable {
+            let hours: Double
+            let asOf: String
+            let source: String
+            let expectedId: Int?
+
+            enum CodingKeys: CodingKey { case hours, asOf, source, expectedId }
+
+            func encode(to encoder: Encoder) throws {
+                var fields = encoder.container(keyedBy: CodingKeys.self)
+                try fields.encode(hours, forKey: .hours)
+                try fields.encode(asOf, forKey: .asOf)
+                try fields.encode(source, forKey: .source)
+                try fields.encode(expectedId, forKey: .expectedId)
+            }
+        }
+        struct Receipt: Decodable { let baseline: MaintenanceHourBaseline }
+        let data = try await post(Submission(hours: hours, asOf: asOf, source: source, expectedId: expectedID),
+                                  url: endpoint.maintenanceHoursURL(), origin: endpoint.address)
+        let stored = try JSONDecoder().decode(Receipt.self, from: data).baseline
+        guard stored.id > 0, stored.hours == hours, stored.asOf == asOf, stored.source == source else {
+            throw MonitorError.invalidResponse
+        }
+    }
+
+    func saveMaintenanceRecord(_ fields: MaintenanceRecordFields, editing record: MaintenanceRecord?,
+                               requestID: UUID, endpoint: MonitorEndpoint) async throws {
+        guard fields != record?.fields else { return }
+        struct NewRecord: Encodable { let requestId: String; let fields: MaintenanceRecordChanges }
+        struct UpdateRecord: Encodable {
+            let maintenanceId: Int
+            let expectedRevision: Int
+            let fields: MaintenanceRecordChanges
+        }
+        struct Receipt: Decodable { let maintenance_id: Int; let revision: Int? }
+        let changes = MaintenanceRecordChanges(fields: fields, previous: record?.fields)
+        let url = try endpoint.maintenanceRecordsURL(editing: record != nil)
+        let data: Data
+        if let record {
+            data = try await post(UpdateRecord(maintenanceId: record.id, expectedRevision: record.revision,
+                                               fields: changes), url: url, origin: endpoint.address)
+        } else {
+            data = try await post(NewRecord(requestId: requestID.uuidString.lowercased(), fields: changes),
+                                  url: url, origin: endpoint.address)
+        }
+        let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+        guard receipt.maintenance_id > 0 else { throw MonitorError.invalidResponse }
+        if let record, receipt.maintenance_id != record.id || (receipt.revision ?? -1) < record.revision {
             throw MonitorError.invalidResponse
         }
     }

@@ -1,59 +1,57 @@
-# printowl 원격 모니터
+# printowl 원격 연결
 
-프린터와 같은 네트워크에 연결된 Mac의 printowl이 P1S 상태와 최신 카메라 프레임을 수신합니다. 외부에서는 동일한 Tailscale 계정으로 iPhone 앱이나 브라우저를 열어 진행률, 카메라, 자동 비전 알림을 확인합니다. Mac이 깨어 있고 printowl과 Tailscale이 실행 중이어야 합니다.
+집에 둔 **수집 서버 한 대**와 외부 클라이언트를 같은 Tailscale 소유자 계정으로 연결합니다. 서버에서만 P1S에 직접 연결합니다. [Windows 설치](ALWAYS_ON.md) · [Mac과 iPhone 연결](ALWAYS_ON.md#clients) · [Ubuntu 설치](UBUNTU.md)
 
-원격 연결은 Tailscale Serve의 HTTPS와 소유자 계정을 사용합니다. 서비스는 서버의 `127.0.0.1`에만 바인딩됩니다. 업데이트된 iPhone 앱은 동일한 소유자 권한으로 스풀을 등록하고 현재 Vision 경고에 정상 확인을 기록할 수 있습니다. 공유기 포트포워딩과 Tailscale Funnel은 구성에 필요하지 않습니다. 연결 주소에 발급한 HTTPS 인증서의 기기 이름과 tailnet DNS 이름은 공개 인증서 로그에 기록될 수 있습니다. [Tailscale HTTPS 설정](https://tailscale.com/docs/how-to/set-up-https-certificates)
+![집 서버와 외부 앱 연결도](../assets/portfolio/server-map.svg)
 
-## 소유자 설정
+## Windows에서 원격 연결 복구
 
-이 프로젝트와 Mac용 앱이 있으면 Mac의 터미널에서 아래 첫 두 줄을 실행해 계정 정보를 자동으로 저장할 수 있습니다. 생성된 주소만 표시합니다. `serve status`에 `8443`을 쓰는 다른 서비스가 없으면 마지막 명령을 실행한 뒤 printowl 0.1.6을 다시 엽니다. 처음 HTTPS를 쓰는 경우 터미널에 표시되는 Tailscale 승인 링크를 열고 마지막 명령을 다시 실행합니다. [Mac에서 Tailscale 터미널 사용](https://tailscale.com/docs/reference/tailscale-cli?tab=macos)
+로컬 대시보드와 서버 작업이 정상인데 원격 주소가 열리지 않으면 집 PC의 PowerShell에서 확인합니다.
 
-```sh
-tailcli() { TAILSCALE_BE_CLI=1 /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"; }
-tailcli status --json | python3 packaging/prepare_tailnet.py
-tailcli serve status
-# 8443이 비어 있을 때 실행
-tailcli serve --bg --https=8443 http://127.0.0.1:8770
+```powershell
+$tailscale = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+& $tailscale serve status
+Get-NetTCPConnection -State Listen -LocalPort 8770
 ```
 
-아래 단계의 2~3번은 계정과 주소를 직접 입력하거나 소스에서 실행할 때 사용합니다.
+- 정상 경로는 **집 PC의 HTTPS 8443 → 127.0.0.1의 8770**입니다. 이 경로가 있으면 같은 계정의 다른 기기에서 집 PC HTTPS 주소 뒤에 `/api/v1/version`을 붙여 서버 버전을 확인합니다.
+- Tailscale에서 [Run unattended](https://tailscale.com/docs/how-to/run-unattended)를 확인합니다. 로그인 전에 접속하려면 PC가 깨어 있고 이 옵션도 켜져 있어야 합니다.
+- 경로가 없고 8443이 비어 있으며 8770이 printowl을 가리킬 때만 아래 명령으로 복구합니다. [Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)를 처음 쓸 때는 HTTPS 승인 링크가 표시될 수 있습니다.
 
-1. Mac과 iPhone에서 Tailscale에 동일한 계정으로 로그인합니다. Mac에서 P1S에 직접 연결된 printowl의 출력 탭을 확인합니다.
-2. Mac의 실제 Tailscale DNS 이름과 로그인 이름을 확인합니다. 아래 예시의 두 값을 내 계정 정보로 바꿔 `~/Library/Application Support/printowl/remote.json`에 저장합니다.
-
-   ```json
-   {
-     "owner": "your-login@example.com",
-     "hostname": "your-mac.your-tailnet.ts.net:8443",
-     "port": 8770
-   }
-   ```
-
-3. 터미널에서 설정 파일의 읽기 권한을 소유자로 제한하고 printowl 0.1.6을 다시 엽니다. 직접 소스에서 실행한다면 등록 이력을 쓰도록 기존 데이터베이스와 설정 파일을 지정합니다.
-
-   ```sh
-   chmod 600 "$HOME/Library/Application Support/printowl/remote.json"
-   # 패키징된 앱은 재실행 시 설정 파일을 자동으로 읽습니다.
-   # 소스로 실행할 때만 아래 명령을 사용합니다.
-   python3 -B -m guardian serve \
-     --db "$HOME/Library/Application Support/printowl/print_guardian.sqlite3" \
-     --remote-config "$HOME/Library/Application Support/printowl/remote.json"
-   ```
-
-4. 개발 세션과 별도로, 소유자가 승인한 Mac 운영 세션에서 `tailscale serve status`로 기존 서비스를 확인합니다. `8443`이 비어 있으면 다음 명령으로 루프백 서비스에만 연결합니다. Tailnet에서 HTTPS 사용이 아직 활성화되지 않았으면 Tailscale 안내에 따라 소유자가 설정합니다. 표준 HTTPS 포트 `443`을 사용할 때는 설정의 DNS 이름에서 `:8443`을 빼고 명령의 포트도 `443`으로 맞춥니다. [Tailscale Serve 명령](https://tailscale.com/docs/reference/tailscale-cli/serve)
-
-   ```sh
-   tailscale serve --bg --https=8443 http://127.0.0.1:8770
-   ```
-
-5. iPhone에서 Wi-Fi를 끄고 Tailscale에 연결합니다. printowl 앱의 연결 주소 또는 Safari 주소창에 `https://`와 실제 설정의 DNS 이름 및 포트를 입력합니다. 정상 출력의 진행률과 갱신되는 카메라 프레임을 확인합니다. 브라우저와 앱에 보이는 알림은 현재 출력 작업을 열어 두는 동안 갱신됩니다.
-
-이 매핑을 제거하려면 소유자 운영 세션에서 다음 명령을 실행합니다. [Tailscale Serve 제거](https://tailscale.com/docs/reference/tailscale-cli/serve#disable-tailscale-serve)
-
-```sh
-tailscale serve --bg --https=8443 off
+```powershell
+& $tailscale serve --bg --https=8443 http://127.0.0.1:8770
 ```
 
-개발 시뮬레이션에서 소유자 검증, 상태 및 프레임 요청, 스풀 등록 재시도와 정상 확인의 접근 경계를 검사합니다. 실제 iPhone에서의 새 기능 검증은 서버와 앱을 함께 업데이트한 뒤 수행합니다.
+## 집에 두는 Mac을 서버로 쓰는 경우
 
-Mac 설치본 0.1.13에는 잠금 화면용 APNs 런타임이 포함됩니다. Python 소스에서 운영할 때는 선택 항목 `.[push]`가 필요합니다. 권한이 있는 네이티브 iPhone 앱에서 Tailscale 소유자 인증으로 한 대를 등록합니다. 등록 토큰과 발송 기록은 서버 DB 옆의 접근 제한 폴더에 보존합니다. 일반 알림 문구만 보내며 Apple의 수락 응답은 iPhone의 실제 표시나 사용자 확인으로 집계하지 않습니다. [잠금 화면 설정](../ios/README.md#잠금-화면-알림)
+**Windows에 이미 설치했다면 건너뜁니다.** Mac에서 사용자가 로그인해 있고, Mac이 깨어 있고, printowl과 Tailscale이 실행 중이어야 합니다. [HTTPS 인증서](https://tailscale.com/docs/how-to/set-up-https-certificates)에 쓰인 기기 이름과 tailnet 이름은 공개 인증서 로그에 남을 수 있습니다.
+
+1. Mac 앱의 **연결 → 로컬 대시보드 사용**을 선택하고 앱을 다시 엽니다. **설정 → 프린터 등록**에서 IP, 일련번호, LAN Access Code를 입력합니다. 키체인 사용을 승인하고 상태와 카메라를 확인합니다.
+2. Tailscale에 로그인한 후 Mac 터미널에서 `portfolio/printowl` 폴더로 이동합니다. 아래 명령은 소유자와 호스트를 `~/Library/Application Support/printowl/remote.json`에 저장합니다. 주소만 본인 기기에 보관합니다.
+
+```sh
+printowl_tailscale() { TAILSCALE_BE_CLI=1 /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"; }
+printowl_tailscale status --json | python3 packaging/prepare_tailnet.py
+printowl_tailscale serve status
+```
+
+3. printowl을 완전히 종료하고 다시 엽니다. Mac의 Serve 포트 8443을 다른 서비스가 사용하지 않을 때만 같은 터미널에서 아래 명령을 실행합니다. 앱의 로컬 관리 포트 8765는 외부로 연결하지 마세요.
+
+```sh
+printowl_tailscale serve --bg --https=8443 http://127.0.0.1:8770
+```
+
+4. [iPhone](../ios/README.md)에서 같은 소유자 계정으로 Tailscale을 연결한 후 Mac의 HTTPS 주소를 입력합니다. Wi-Fi를 끈 상태에서 진행률과 카메라 갱신을 확인합니다.
+
+## 어떤 데이터가 어디로 가나요
+
+| 목적 | 전송·보관 내용 |
+| --- | --- |
+| 원격 화면 | 집 PC가 카메라와 화면에 필요한 상태·이력을 인증된 클라이언트로 보냅니다. 관리용 8765와 원격용 8770은 루프백에서만 수신합니다. 신뢰할 수 있는 개인 PC에서 운영하세요. |
+| Vision | 활성화하면 로컬 Ollama가 프레임을 처리합니다. printowl은 DB에 원본 영상 대신 관측 결과와 식별자를 기록합니다. |
+| 외기 | 지역 등록 후 Open-Meteo에 좌표를 보내 외기 모델값을 가져옵니다. |
+| 알림 | [ntfy](ALWAYS_ON.md#alerts)를 선택하면 ntfy.sh에 토픽과 고정 문구를 보냅니다. 토픽을 아는 사람은 구독·발송할 수 있습니다. 별도 구성한 [APNs](../ios/README.md#잠금-화면-알림)는 기기 토큰과 알림·수신 확인에 필요한 정보를 사용합니다. |
+
+Mac이나 Ubuntu의 ntfy 설정 파일은 서버 DB 옆에서 `.sqlite3`을 `.ntfy.json`으로 바꾼 이름을 씁니다. JSON의 `topic`에 `printowl-`과 임의로 생성한 소문자 16진수 32자리를 이어 붙입니다. 서버 계정 전용 파일로 만들고 접근 모드를 `600`으로 제한하세요. 서버를 다시 열고 [구독과 테스트](ALWAYS_ON.md#alerts)를 진행합니다.
+
+공유기 포트포워딩과 Tailscale Funnel은 사용하지 않습니다. 비공개 서버 주소, 토픽, 인증 파일, 작업 DB, 원본 프레임과 운영 로그는 공개 저장소에 넣지 마세요.

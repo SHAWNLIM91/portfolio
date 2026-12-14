@@ -19,6 +19,8 @@ $stage = Join-Path $root 'upgrade-stage'
 $previous = Join-Path $stage 'previous-app'
 $restartOld = Join-Path $stage 'was-running'
 $healthUri = 'http://127.0.0.1:8765/healthz'
+$pushPayloadName = 'printowl-push-cp314-win_amd64.zip'
+$pushDigestName = "$pushPayloadName.sha256"
 $lock = $null
 $result = 0
 
@@ -83,27 +85,49 @@ function Restore-PrintowlApp {
     }
 }
 
-function Expand-VerifiedWheel([string] $Wheel, [string] $Destination, [string] $Version) {
+function Expand-AllowedArchive([string] $Archive, [string] $Destination, [string] $Allowed,
+                               [int] $MaxFiles, [long] $MaxEntryBytes, [long] $MaxTotalBytes) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $prefix = [regex]::Escape("printowl-$Version.dist-info")
-    $allowed = '^(?:print_guardian\.py|guardian/[A-Za-z0-9_]+\.py|guardian/fixtures/(?:mock/[A-Za-z0-9_.-]+\.json|replay/microsd-sample\.json|ui/pictogram\.svg)|' +
-        $prefix + '/(?:METADATA|WHEEL|entry_points\.txt|top_level\.txt|RECORD))$'
     $entries = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $zip = [IO.Compression.ZipFile]::OpenRead($Wheel)
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
     try {
-        $total = 0
-        if ($zip.Entries.Count -gt 200) { throw 'Unexpected number of files in the update.' }
+        $total = [long]0
+        if ($zip.Entries.Count -gt $MaxFiles) { throw 'Unexpected number of files in the update.' }
         foreach ($entry in $zip.Entries) {
-            if ($entry.FullName -cnotmatch $allowed -or !$entries.Add($entry.FullName) -or $entry.Length -gt 4194304) {
+            if ($entry.FullName -cnotmatch $Allowed -or !$entries.Add($entry.FullName) -or $entry.Length -gt $MaxEntryBytes) {
                 throw 'The update contains an unexpected file.'
             }
             $total += $entry.Length
-            if ($total -gt 8388608) { throw 'The update payload is too large.' }
+            if ($total -gt $MaxTotalBytes) { throw 'The update payload is too large.' }
         }
     } finally {
         $zip.Dispose()
     }
-    [IO.Compression.ZipFile]::ExtractToDirectory($Wheel, $Destination)
+    [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $Destination)
+}
+
+function Expand-VerifiedWheel([string] $Wheel, [string] $Destination, [string] $Version) {
+    $prefix = [regex]::Escape("printowl-$Version.dist-info")
+    $allowed = '^(?:print_guardian\.py|guardian/[A-Za-z0-9_]+\.py|guardian/fixtures/(?:mock/[A-Za-z0-9_.-]+\.json|replay/microsd-sample\.json|ui/pictogram\.svg)|' +
+        $prefix + '/(?:METADATA|WHEEL|entry_points\.txt|top_level\.txt|RECORD))$'
+    Expand-AllowedArchive $Wheel $Destination $allowed 200 4194304 8388608
+}
+
+function Expand-VerifiedPush([string] $Source, [string] $Destination, [string] $Digest) {
+    Assert-RegularPath $Source 'Leaf'
+    if ((Get-Item -LiteralPath $Source).Length -gt 16777216) { throw 'The push payload is too large.' }
+    $archive = Join-Path $Destination $pushPayloadName
+    Copy-Item -LiteralPath $Source -Destination $archive
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $Digest) {
+        throw 'The push payload does not match its SHA-256 digest.'
+    }
+    $modules = '(?:anyio|certifi|cffi|cryptography|h11|h2|hpack|httpcore|httpx|hyperframe|idna|pycparser|typing_extensions)'
+    $segment = '[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?'
+    $allowed = '\A(?:typing_extensions\.py|_cffi_backend\.cp314-win_amd64\.pyd|cryptography/hazmat/bindings/_rust\.pyd|' +
+        $modules + '/(?:' + $segment + '/)*' + $segment + '\.(?:py|pyi|typed|pem|h|cfg|md|txt)|' +
+        $modules + '-[0-9.]+\.dist-info/(?:INSTALLER|METADATA|RECORD|REQUESTED|WHEEL|entry_points\.txt|top_level\.txt|(?:licenses/)?LICENSE(?:\.[A-Za-z]+)?|sboms/' + $segment + '\.json))\z'
+    Expand-AllowedArchive $archive $Destination $allowed 650 16777216 25165824
+    [IO.File]::WriteAllText((Join-Path $Destination $pushDigestName), $Digest, [Text.Encoding]::ASCII)
 }
 
 try {
@@ -138,8 +162,30 @@ try {
         $manifest.wheel -cne $wheelName -or [string]$manifest.sha256 -notmatch '\A[0-9A-Fa-f]{64}\z') {
         throw 'The update manifest is invalid.'
     }
+    $installedPush = Join-Path $app $pushPayloadName
+    $installedPushDigest = Join-Path $app $pushDigestName
+    $previousDigest = $null
+    if ((Test-Path -LiteralPath $installedPush) -or (Test-Path -LiteralPath $installedPushDigest)) {
+        Assert-RegularPath $installedPush 'Leaf'
+        Assert-RegularPath $installedPushDigest 'Leaf'
+        if ((Get-Item -LiteralPath $installedPushDigest).Length -ne 64) { throw 'The installed push digest is invalid.' }
+        $previousDigest = [IO.File]::ReadAllText($installedPushDigest)
+        if ($previousDigest -notmatch '\A[0-9A-Fa-f]{64}\z') { throw 'The installed push digest is invalid.' }
+    }
+    $pushSource = $null
+    $pushDigest = $previousDigest
+    if ($manifest.PSObject.Properties.Name -contains 'push_sha256') {
+        if ($manifest.push_sha256 -isnot [string] -or $manifest.push_sha256 -notmatch '\A[0-9A-Fa-f]{64}\z') {
+            throw 'The push payload digest is invalid.'
+        }
+        $pushDigest = $manifest.push_sha256
+        $pushSource = Join-Path $PSScriptRoot $pushPayloadName
+    } elseif ($previousDigest) {
+        $pushSource = $installedPush
+    }
     $installedHealth = Get-Health
-    if ($installedHealth.ok -eq $true -and $installedHealth.release -ceq $version -and (Test-PrivateListener)) {
+    if ($installedHealth.ok -eq $true -and $installedHealth.release -ceq $version -and
+        $pushDigest -eq $previousDigest -and (Test-PrivateListener)) {
         Write-Host "printowl $version is already running."
         exit 0
     }
@@ -160,21 +206,46 @@ try {
         }
         $candidate = Join-Path $stage 'candidate-app'
         Expand-VerifiedWheel $wheel $candidate $version
+        $probeMode = 'core'
+        if ($pushSource) {
+            Expand-VerifiedPush $pushSource $candidate $pushDigest
+            $probeMode = 'push'
+        }
         $probe = Join-Path $stage 'preflight.py'
         $probeCode = @'
 from pathlib import Path
 import sys
 candidate = Path(sys.argv[1]).resolve()
-sys.path.insert(0, str(candidate))
+old_app = Path(sys.argv[3]).resolve()
+sys.path[:] = [str(candidate)] + [entry for entry in sys.path if Path(entry).resolve() != old_app]
 from guardian import __version__
 from guardian.server import serve
 from guardian.store import Store
 if __version__ != sys.argv[2] or not Path(sys.modules['guardian'].__file__).is_relative_to(candidate):
     raise SystemExit('The staged printowl release did not match.')
 Store(':memory:').close()
+if sys.argv[4] == 'push':
+    import sysconfig
+    if sys.version_info[:2] != (3, 14) or sysconfig.get_platform() != 'win-amd64':
+        raise SystemExit('The staged push libraries require Windows CPython 3.14 x64.')
+    from guardian.native_push import supported
+    import _cffi_backend
+    import h2
+    import httpx
+    from cryptography.hazmat.bindings import _rust
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    if not supported() or not all(Path(module.__file__).resolve().is_relative_to(candidate)
+                                  for module in (_cffi_backend, h2, httpx, _rust)):
+        raise SystemExit('The staged push libraries did not load from the update.')
+    with httpx.Client(http1=False, http2=True, trust_env=False):
+        key = ec.generate_private_key(ec.SECP256R1())
+        algorithm = ec.ECDSA(hashes.SHA256())
+        sample = b'printowl push package preflight'
+        key.public_key().verify(key.sign(sample, algorithm), sample, algorithm)
 '@
         [IO.File]::WriteAllText($probe, $probeCode, [Text.UTF8Encoding]::new($false))
-        & $python -B $probe $candidate $version
+        & $python -B $probe $candidate $version $app $probeMode
         if ($LASTEXITCODE -ne 0) { throw 'The staged app failed the existing Python runtime check.' }
 
         if ((Get-PrintowlTask).State -eq 'Running') { [IO.File]::WriteAllText($restartOld, '') }

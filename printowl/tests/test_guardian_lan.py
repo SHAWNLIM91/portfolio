@@ -318,6 +318,24 @@ class LiveLinkTests(unittest.TestCase):
         self.assertEqual(job["progress_pct"], 42)
         self.assertEqual(job["first_observed_at"], AT.isoformat())
 
+    def test_runtime_only_accrues_between_fresh_same_job_running_reports(self):
+        base = self.store.save_hour_baseline(100, "2026-12-13", "사용자 입력")
+        at = datetime.fromisoformat(base["created_at"])
+        link, _ = make_link(self.store, [])
+        reports = (
+            (0, report(task_id="123", gcode_state="RUNNING", mc_percent=42)),
+            (5, report(mc_percent=43)),
+            (6, report(gcode_state="PAUSE")),
+            (9, report(gcode_state="RUNNING")),
+            (45, report(mc_percent=44)),
+            (48, report(mc_percent=45)),
+            (49, report(task_id="456", gcode_state="RUNNING", mc_percent=2)),
+            (51, report(mc_percent=3)),
+        )
+        for seconds, payload in reports:
+            link.handle_payload(json.dumps(payload).encode(), at + timedelta(seconds=seconds))
+        self.assertEqual(self.store.hour_baseline()["observed_seconds"], 10)
+
     def test_reports_are_evaluated_and_recorded_without_opening_the_page(self):
         link, sock = make_link(self.store, [
             connack(), suback(),

@@ -81,6 +81,17 @@ class VisionIntegrationTests(unittest.TestCase):
         self.assertNotIn("frame_ids", remote["vision"]["alert"])
         self.assertNotIn("Synthetic", str(remote["vision"]))
 
+        restarted.push_sends = lambda incident_id: (1, 2, 3, 4, 5, 6) if incident_id == alert["id"] else ()
+        status = restarted.remote_snapshot()["vision"]["alert"]
+        self.assertEqual(status["sent_reminders"], 6)
+        self.assertEqual(status["delivered_reminders"], 0)
+        self.assertNotIn("insufficient_sends", status["pause_blockers"])
+        self.assertIn("control_unverified", status["pause_blockers"])
+        self.assertFalse(status["pause_ready"])
+        self.report(task_id="43", gcode_state="RUNNING", mc_percent=0)
+        self.assertIsNone(restarted.remote_snapshot()["vision"]["alert"])
+        self.assertEqual(self.store.list_attempts(), [])
+
     def test_quick_pause_and_resume_cannot_join_evidence_segments(self):
         self.at -= timedelta(seconds=10)
         self.report(task_id="42", gcode_state="RUNNING")
@@ -136,11 +147,11 @@ class VisionIntegrationTests(unittest.TestCase):
                          [1, 1, 2, 3, 4, 5, 6, 6, None])
         self.assertIsNone(reminder_number(300, active=False, reviewed_normal=False))
         self.assertIsNone(reminder_number(300, active=True, reviewed_normal=True))
-        allowed = dict(active=True, reviewed_normal=False, acknowledged=tuple(range(1, 7)), enabled=True, verified=True)
+        allowed = dict(active=True, reviewed_normal=False, sent=tuple(range(1, 7)), enabled=True, verified=True)
         self.assertFalse(pause_ready(1799, **allowed))
         self.assertTrue(pause_ready(1800, **allowed))
         for key, value in (("active", False), ("reviewed_normal", True), ("verified", False), ("enabled", False),
-                           ("acknowledged", (1, 2, 3, 4, 5, 5))):
+                           ("sent", (1, 2, 3, 4, 5, 5))):
             with self.subTest(key=key):
                 self.assertFalse(pause_ready(1800, **dict(allowed, **{key: value})))
 

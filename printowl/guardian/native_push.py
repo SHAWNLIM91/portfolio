@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import stat
 from threading import Lock
@@ -30,7 +31,10 @@ _PRIVATE_KEY_NAME = re.compile(r"[A-Za-z0-9_-]{1,100}\.p8")
 _DEVICE_TOKEN = re.compile(r"(?:[a-f0-9]{2}){1,128}")
 _REGISTRATION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 _INCIDENT_ID = re.compile(r"vision-loose-[a-f0-9]{24}")
+_RECEIPT = re.compile(r"[a-f0-9]{64}")
 _TEST_INTERVAL = 30
+_RECEIPT_WINDOW = 120
+_ATTEMPT_RETENTION = 7 * 86400
 _TEST_MESSAGE = "잠금 화면 알림 테스트입니다."
 _VISION_MESSAGE = "필라멘트 이상이 반복 감지됐습니다. 출력을 확인하세요."
 
@@ -43,6 +47,27 @@ CREATE TABLE IF NOT EXISTS attempts (
     id TEXT NOT NULL, scope TEXT NOT NULL, incident_id TEXT NOT NULL, slot INTEGER NOT NULL,
     created_at INTEGER NOT NULL, outcome TEXT NOT NULL,
     PRIMARY KEY (id, scope, incident_id, slot)
+);
+CREATE TABLE IF NOT EXISTS recipient_generation (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS recipient_generation_insert AFTER INSERT ON recipient BEGIN
+    INSERT INTO recipient_generation VALUES (NEW.singleton, lower(hex(randomblob(16))))
+    ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation;
+END;
+CREATE TRIGGER IF NOT EXISTS recipient_generation_update AFTER UPDATE ON recipient
+WHEN OLD.id != NEW.id OR OLD.token != NEW.token OR OLD.scope != NEW.scope BEGIN
+    UPDATE recipient_generation SET generation = lower(hex(randomblob(16))) WHERE singleton = NEW.singleton;
+END;
+CREATE TRIGGER IF NOT EXISTS recipient_generation_delete AFTER DELETE ON recipient BEGIN
+    DELETE FROM recipient_generation WHERE singleton = OLD.singleton;
+END;
+INSERT OR IGNORE INTO recipient_generation SELECT singleton, lower(hex(randomblob(16))) FROM recipient;
+CREATE TABLE IF NOT EXISTS delivery_receipts (
+    digest TEXT PRIMARY KEY, id TEXT NOT NULL, scope TEXT NOT NULL, generation TEXT NOT NULL,
+    incident_id TEXT NOT NULL, slot INTEGER NOT NULL CHECK (slot BETWEEN 1 AND 6),
+    expires_at INTEGER NOT NULL, received_at INTEGER,
+    UNIQUE (id, scope, generation, incident_id, slot)
 );
 """
 
@@ -220,8 +245,57 @@ class NativePush:
             return self._recipient(db) is not None
 
     def _recipient(self, db):
-        return db.execute("SELECT id, token FROM recipient WHERE singleton = 1 AND scope = ?",
+        return db.execute("SELECT r.id, r.token, g.generation FROM recipient AS r "
+                          "JOIN recipient_generation AS g USING (singleton) WHERE r.singleton = 1 AND r.scope = ?",
                           (self.scope,)).fetchone()
+
+    def record_receipt(self, receipt):
+        """Record an authenticated receipt for the current registration's live delivery attempt."""
+        if not _match(receipt, _RECEIPT):
+            raise ValueError("invalid APNs receipt")
+        if not self.path.is_file():
+            return False
+        self._initialize()
+        digest = hashlib.sha256(receipt.encode("ascii")).hexdigest()
+        now = int(self.clock())
+        with self._database(write=True) as db:
+            recipient = self._recipient(db)
+            if not recipient:
+                return False
+            registration_id, _, generation = recipient
+            return db.execute(
+                "UPDATE delivery_receipts SET received_at = COALESCE(received_at, ?) "
+                "WHERE digest = ? AND id = ? AND scope = ? AND generation = ? AND ? < expires_at "
+                "AND expires_at <= ? AND EXISTS (SELECT 1 FROM attempts AS a "
+                "WHERE a.id = delivery_receipts.id AND a.scope = delivery_receipts.scope "
+                "AND a.incident_id = delivery_receipts.incident_id AND a.slot = delivery_receipts.slot "
+                "AND a.outcome IN ('claimed', 'accepted'))",
+                (now, digest, registration_id, self.scope, generation, now, now + _RECEIPT_WINDOW),
+            ).rowcount == 1
+
+    def sent_slots(self, incident_id):
+        """Require Apple acceptance of an alert dispatched to the current registration."""
+        return self._accepted_slots(incident_id, require_receipt=False)
+
+    def delivered_slots(self, incident_id):
+        """Require Apple acceptance and a timely receipt from the current registered iPhone."""
+        return self._accepted_slots(incident_id, require_receipt=True)
+
+    def _accepted_slots(self, incident_id, *, require_receipt):
+        if not _match(incident_id, _INCIDENT_ID):
+            raise ValueError("invalid Vision incident")
+        if not self.path.is_file():
+            return ()
+        self._initialize()
+        with self._database() as db:
+            rows = db.execute(
+                "SELECT d.slot FROM delivery_receipts AS d JOIN attempts AS a USING (id, scope, incident_id, slot) "
+                "JOIN recipient AS r USING (id, scope) JOIN recipient_generation AS g USING (singleton) "
+                "WHERE d.scope = ? AND d.incident_id = ? AND d.generation = g.generation "
+                "AND a.outcome = 'accepted' AND (? = 0 OR d.received_at IS NOT NULL) ORDER BY d.slot",
+                (self.scope, incident_id, require_receipt),
+            )
+            return tuple(row[0] for row in rows)
 
     def test(self, registration_id, *, delay=0):
         registration_id = _registration_id(registration_id)
@@ -257,26 +331,35 @@ class NativePush:
         return int(self._deliver(recipient, incident_id, slot, _VISION_MESSAGE, current=current))
 
     def _claim(self, db, registration_id, incident_id, slot, now):
-        db.execute("DELETE FROM attempts WHERE created_at < ?", (now - 7 * 86400,))
+        db.execute("DELETE FROM attempts WHERE created_at < ?", (now - _ATTEMPT_RETENTION,))
+        db.execute("DELETE FROM delivery_receipts WHERE expires_at < ?", (now - _ATTEMPT_RETENTION,))
         return db.execute("INSERT OR IGNORE INTO attempts VALUES (?, ?, ?, ?, ?, 'claimed')",
                           (registration_id, self.scope, incident_id, slot, now)).rowcount == 1
 
     def _deliver(self, recipient, incident_id, slot, message, *, current=None):
-        registration_id, token = recipient
+        registration_id, token, generation = recipient
         now = int(self.clock())
         collapse_id = hashlib.sha256(f"{incident_id}:{slot}".encode("ascii")).hexdigest()
+        expires_at = now + _RECEIPT_WINDOW
         headers = {"apns-topic": self.topic, "apns-push-type": "alert", "apns-priority": "10",
-                   "apns-expiration": str(now + 120), "apns-collapse-id": collapse_id,
+                   "apns-expiration": str(expires_at), "apns-collapse-id": collapse_id,
                    "content-type": "application/json"}
-        payload = _json({"aps": {"alert": {"title": "printowl", "body": message}, "sound": "default"}})
-        with self._database() as db:
+        payload = {"aps": {"alert": {"title": "printowl", "body": message}, "sound": "default"}}
+        with self._database(write=incident_id != "test") as db:
             latest = self._recipient(db)
+            if latest == recipient and incident_id != "test":
+                receipt = secrets.token_hex(32)
+                digest = hashlib.sha256(receipt.encode("ascii")).hexdigest()
+                db.execute("INSERT INTO delivery_receipts VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                           (digest, registration_id, self.scope, generation, incident_id, slot, expires_at))
+                payload["aps"]["mutable-content"] = 1
+                payload["printowl_receipt"] = receipt
         status = None
         if latest != recipient or (current is not None and not current()):
             outcome = "withdrawn"
         else:
             try:
-                status = self.sender(token, headers, payload, now)
+                status = self.sender(token, headers, _json(payload), now)
             except (OSError, httpx.HTTPError):
                 outcome = "unknown"
             else:

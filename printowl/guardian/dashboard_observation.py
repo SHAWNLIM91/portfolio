@@ -64,7 +64,7 @@ def weather_settings(location, context):
     return ("<section class='wide' id='weather-location'><h2>외기 지역</h2>"
             "<p class='note'>설치 지역의 외기 모델값을 조회할 때 반올림한 좌표를 Open-Meteo에 보냅니다.</p>"
             "<form class='inline' method='post' action='/weather/location'>" + context
-            + f"<label>지역 이름<input name='label' value='{label}' maxlength='80' placeholder='예: 서울 서초구' required></label>"
+            + f"<label>지역 이름<input name='label' value='{label}' maxlength='80' placeholder='예: 작업실' required></label>"
             + f"<label>위도<input type='number' name='latitude' value='{lat}' min='-90' max='90' step='any' required></label>"
             + f"<label>경도<input type='number' name='longitude' value='{lon}' min='-180' max='180' step='any' required></label>"
             + "<div><button type='submit'>지역 저장</button></div></form>" + remove + "</section>")

@@ -2,9 +2,11 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -65,6 +67,7 @@ class NativePushTests(unittest.TestCase):
     def test_one_phone_can_rotate_token_and_racing_slots_send_once(self):
         service = self.service()
         self.assertFalse(service.has_subscriptions())
+        self.assertEqual(service.sent_slots(INCIDENT), ())
         self.assertFalse(self.sidecar.exists())
         self.assertTrue(service.register(PHONE, TOKEN))
         self.assertTrue(service.has_subscriptions())
@@ -78,12 +81,17 @@ class NativePushTests(unittest.TestCase):
             results = list(pool.map(lambda _: self.service().send_alert(INCIDENT, 1), range(4)))
         self.assertEqual(sum(results), 1)
         self.assertEqual(self.service().send_alert(INCIDENT, 1), 0)
+        self.assertEqual(self.service().sent_slots(INCIDENT), (1,))
+        self.assertEqual(service.sent_slots("vision-loose-" + "2" * 24), ())
+        self.assertEqual(service.delivered_slots(INCIDENT), ())
         token, headers, payload, now = self.calls[0]
         self.assertEqual(token, NEW_TOKEN)
         self.assertEqual((headers["apns-topic"], headers["apns-priority"], headers["apns-push-type"]), (TOPIC, "10", "alert"))
         self.assertEqual(int(headers["apns-expiration"]), now + 120)
         self.assertEqual(len(headers["apns-collapse-id"]), 64)
-        self.assertEqual(set(payload), {"aps"})
+        self.assertEqual(set(payload), {"aps", "printowl_receipt"})
+        self.assertRegex(payload["printowl_receipt"], r"^[a-f0-9]{64}$")
+        self.assertEqual(payload["aps"]["mutable-content"], 1)
         self.assertEqual(payload["aps"]["sound"], "default")
         self.assertNotIn(INCIDENT, json.dumps(payload))
         self.assertNotIn(NEW_TOKEN, json.dumps(payload))
@@ -97,6 +105,8 @@ class NativePushTests(unittest.TestCase):
         self.assertTrue(service.test(PHONE, delay=7))
         self.assertEqual(delays, [7])
         self.assertIn("테스트", self.calls[0][2]["aps"]["alert"]["body"])
+        self.assertNotIn("printowl_receipt", self.calls[0][2])
+        self.assertNotIn("mutable-content", self.calls[0][2]["aps"])
         with self.assertRaises(native_push.TestRateLimitError):
             self.service().test(PHONE)
         self.now += 30
@@ -116,10 +126,84 @@ class NativePushTests(unittest.TestCase):
         self.assertEqual(service.send_alert(INCIDENT, 1, current=lambda: next(current)), 0)
         self.assertEqual(service.send_alert(INCIDENT, 2), 0)
         self.assertEqual(self.service().send_alert(INCIDENT, 2), 0)
+        self.assertEqual(self.service().sent_slots(INCIDENT), ())
         self.assertEqual(self.calls, [])
         self.assertEqual(self.service(sender=lambda *_: 410).send_alert(INCIDENT, 3), 0)
         self.assertFalse(service.has_subscriptions())
         self.assertTrue(service.register(OTHER, NEW_TOKEN))
+
+    def test_receipt_can_precede_provider_response_but_needs_http_200(self):
+        statuses = iter((200, 503))
+
+        def receiver(token, headers, body, now):
+            self.sender(token, headers, body, now)
+            receipt = json.loads(body)["printowl_receipt"]
+            self.assertTrue(service.record_receipt(receipt))
+            self.assertNotIn(len(self.calls), service.sent_slots(INCIDENT))
+            self.assertNotIn(len(self.calls), service.delivered_slots(INCIDENT))
+            return next(statuses)
+
+        service = self.service(sender=receiver)
+        service.register(PHONE, TOKEN)
+        self.assertEqual(service.send_alert(INCIDENT, 1), 1)
+        self.assertEqual(service.delivered_slots(INCIDENT), (1,))
+        self.assertEqual(service.send_alert(INCIDENT, 2), 0)
+        self.assertEqual(service.sent_slots(INCIDENT), (1,))
+        receipt = self.calls[0][2]["printowl_receipt"]
+        self.assertTrue(service.record_receipt(receipt))
+        self.assertFalse(service.record_receipt(self.calls[1][2]["printowl_receipt"]))
+        self.assertNotIn(receipt, service.path.read_bytes().decode("ascii", errors="ignore"))
+        self.assertEqual(self.service().delivered_slots(INCIDENT), (1,))
+        self.now += 30 * 60
+        self.assertFalse(service.record_receipt(receipt))
+        self.assertEqual(service.delivered_slots(INCIDENT), (1,))
+
+    def test_receipts_expire_and_do_not_transfer_to_another_token_generation(self):
+        service = self.service()
+        self.assertFalse(service.record_receipt("1" * 64))
+        self.assertFalse(self.sidecar.exists())
+        service.register(PHONE, TOKEN)
+        self.assertEqual(service.send_alert(INCIDENT, 1), 1)
+        receipt = self.calls[-1][2]["printowl_receipt"]
+        self.assertEqual(service.delivered_slots(INCIDENT), ())
+        self.now -= 1
+        self.assertFalse(service.record_receipt(receipt))
+        self.now += 1
+        self.assertTrue(service.record_receipt(receipt))
+        service.register(PHONE, TOKEN)
+        self.assertEqual(service.delivered_slots(INCIDENT), (1,))
+        service.register(PHONE, NEW_TOKEN)
+        service.register(PHONE, TOKEN)
+        self.assertFalse(service.record_receipt(receipt))
+        self.assertEqual(service.delivered_slots(INCIDENT), ())
+        self.assertEqual(service.sent_slots(INCIDENT), ())
+        self.assertEqual(service.send_alert(INCIDENT, 1), 0)
+        self.assertEqual(service.send_alert(INCIDENT, 2), 1)
+        self.now += 120
+        self.assertFalse(service.record_receipt(self.calls[-1][2]["printowl_receipt"]))
+        self.assertEqual(service.send_alert(INCIDENT, 3), 1)
+        new_receipt = self.calls[-1][2]["printowl_receipt"]
+        self.assertTrue(service.unregister(PHONE))
+        service.register(PHONE, TOKEN)
+        self.assertFalse(service.record_receipt(new_receipt))
+        self.assertEqual(service.delivered_slots(INCIDENT), ())
+
+    def test_current_legacy_registration_stays_usable_after_additive_migration(self):
+        service = self.service()
+        self.sidecar.mkdir(mode=0o700)
+        with closing(sqlite3.connect(service.path)) as legacy, legacy:
+            legacy.execute("CREATE TABLE recipient (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
+                           "id TEXT NOT NULL, token TEXT NOT NULL, scope TEXT NOT NULL)")
+            legacy.execute("INSERT INTO recipient VALUES (1, ?, ?, ?)", (PHONE, TOKEN, service.scope))
+        service.path.chmod(0o600)
+        self.assertTrue(service.has_subscriptions())
+        self.assertEqual(service.send_alert(INCIDENT, 1), 1)
+        receipt = self.calls[-1][2]["printowl_receipt"]
+        self.assertTrue(service.record_receipt(receipt))
+        with closing(sqlite3.connect(service.path)) as legacy, legacy:
+            legacy.execute("INSERT INTO recipient VALUES (1, ?, ?, ?) ON CONFLICT(singleton) DO UPDATE SET "
+                           "token=excluded.token, scope=excluded.scope", (PHONE, NEW_TOKEN, service.scope))
+        self.assertEqual(service.delivered_slots(INCIDENT), ())
 
     def test_only_apple_host_fixed_http2_transport_and_provider_signature(self):
         with patch("guardian.native_push.httpx.Client") as client:

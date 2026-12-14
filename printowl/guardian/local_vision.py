@@ -6,12 +6,15 @@ import hashlib
 from http import client
 import json
 import socket
+from sys import platform
 import time
 
 
 MODEL = "qwen3.5:9b-q4_K_M"
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 MAX_REPLY_BYTES = 128 * 1024
+DEFAULT_TIMEOUT = 60
+WINDOWS_TIMEOUT = 180
 
 FINDINGS = ("normal", "loose_filament", "unknown", "unreadable")
 QUALITIES = ("ok", "low", "unknown")
@@ -90,8 +93,11 @@ def _finding(reply):
     return {"finding": finding, "quality": quality, "observation": observation}
 
 
-def analyze_frame(jpeg, *, timeout=60):
+def analyze_frame(jpeg, *, timeout=None):
     """Return one model opinion for an in-memory JPEG and its SHA-256 evidence ID."""
+    if timeout is None:
+        # Boot Camp runs Ollama on the CPU. Image prompt evaluation alone can exceed 60 seconds.
+        timeout = WINDOWS_TIMEOUT if platform == "win32" else DEFAULT_TIMEOUT
     start = time.monotonic()
     result = {"model": MODEL, "frame_id": None, "finding": "unknown", "quality": "unknown",
               "observation": "", "error": None}

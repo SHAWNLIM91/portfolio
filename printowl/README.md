@@ -1,42 +1,74 @@
 # printowl
 
-[한국어](#한국어) · [English](#english)
+**Bambu Lab P1S 한 대의 출력을 Mac과 iPhone에서 지켜보는 개인 프로젝트**입니다. 집 PC가 상태와 카메라를 수신하고, 필라멘트가 풀려 쌓인 모습이 반복해서 보이면 확인을 요청합니다.
 
-## 한국어
+[상시 서버 설치와 사용법](docs/ALWAYS_ON.md) · [그림 가이드 PDF](docs/printowl-server-guide.pdf) · [iPhone 빌드](ios/README.md) · [장비 없이 체험](#장비-없이-체험) · [English](#english)
 
-**printowl**은 Bambu Lab P1S의 출력 상태와 카메라를 Mac과 iPhone에서 확인하는 읽기 전용 모니터입니다. 로컬 Vision이 같은 작업의 서로 다른 프레임에서 풀린 필라멘트 징후를 반복 확인하면 대시보드에 알리고, 판단 근거를 작업 이력에 남깁니다. 출력 전 microSD 점검과 스풀·정비 기록도 지원합니다.
+![합성 데이터로 구성한 Mac 원격 대시보드와 iPhone 화면. 두 화면에 동일한 출력의 진행률과 온도가 표시됩니다.](assets/portfolio/printowl-overview.png)
 
-- Python 서버와 SQLite가 관측 및 작업 이력을 관리합니다. Mac 앱은 AppKit·WebKit, iPhone 앱은 SwiftUI로 구성합니다.
-- 0.1.14에는 iPhone 앱 0.1.5(빌드 6)의 서버 버전·호환성 표시, 선택형 네이티브 APNs 알림, 실패 시 복원을 지원하는 Windows 업데이트 소스가 포함됩니다.
-- 실제 P1S에서 상태·카메라와 정상 출력의 Vision 판독을 확인했습니다. APNs 어댑터, 반복 이상과 Windows 업데이트 복원은 모의로 검증했습니다. 실제 잠금 화면 알림 전달과 프린터 자동 일시정지는 미검증입니다.
+*공개 시연에는 합성 입력과 부엉이 아이콘을 사용했습니다. 원격 대시보드와 iPhone 시뮬레이터의 화면입니다.*
 
-[iPhone 설정](ios/README.md) · [원격 모니터링](docs/REMOTE_ACCESS.md)
+## 왜 집에 서버를 두었나
 
-## English
+처음에는 작업용 노트북이 프린터에 직접 연결됐습니다. 노트북을 들고 외출하자 집에 남은 P1S에서 새 데이터를 받을 기기가 사라졌습니다. 그래서 인텔 맥북에 Boot Camp로 Windows를 설치하고 **집에 남는 수집 서버**로 사용했습니다. 외출할 때는 클라이언트만 들고 갑니다.
 
-**printowl** is a read-only monitor for the Bambu Lab P1S on Mac and iPhone. When local vision finds signs of loose filament in separate frames from the same print, printowl alerts the user and records the evidence in the job history. It also includes a pre-print microSD check and spool and maintenance records.
+![집 안 P1S와 Windows 서버, 집 밖 Mac·iPhone의 연결 경로](assets/portfolio/server-map.svg)
 
-- Python and SQLite handle telemetry and job history. The Mac app uses AppKit and WebKit, and the iPhone app uses SwiftUI.
-- v0.1.14 includes server-version and compatibility information in iPhone app 0.1.5 (build 6), optional native APNs notifications, and a Windows updater with rollback on failure.
-- P1S telemetry, camera frames, and vision on a normal print were checked on hardware. The APNs adapter, repeated anomaly alerts, and Windows rollback were tested with simulated inputs. Lock-screen delivery and automatic pausing on hardware remain unverified.
+- **출력 전**　microSD 장착, 읽기, 쓰기 근거를 따로 보여 줍니다. 설치 지역의 외기와 보관한 필라멘트 정보도 확인합니다.
+- **출력 중**　진행률, 레이어, 남은 시간, 온도, 필라멘트 공급원과 목표 설정을 확인합니다. 장비가 제공한 항목만 표시합니다.
+- **출력 후**　월별로 작업을 찾고 부품별 교체 날짜와 당시 사용시간을 기록합니다. iPhone에서 수정한 정비 내역은 같은 서버에 연결한 Mac에서도 확인할 수 있습니다.
 
-[iPhone setup (Korean)](ios/README.md) · [Remote monitoring (Korean)](docs/REMOTE_ACCESS.md)
+## 만들면서 해결한 문제
 
-## 장비 없이 시연 · Try without a printer
+| 관찰한 현상 | 설계와 확인 방법 |
+| --- | --- |
+| 셀룰러에서 새 프레임을 기다릴 때 영상이 깜빡였습니다. | 다음 JPEG를 디코딩한 뒤 교체합니다. 갱신이 끊기면 지난 화면을 숨깁니다. [iPhone 구현](ios/Printowl/Monitor.swift) · [원격 화면](guardian/remote_dashboard.py) |
+| Windows에서 정상 출력도 판독 시간이 60초를 넘었습니다. | Windows의 판독 제한을 180초로 조정했습니다. 재검증한 정상 출력 세 건은 약 160초, 100초, 90초가 걸렸습니다. 느린 판독은 감지 공백을 만들 수 있습니다. [로컬 모델 호출](guardian/local_vision.py) |
+| 한 장의 사진에서는 출력물과 늘어진 필라멘트를 혼동할 수 있습니다. | 같은 출력에서 서로 다른 연속 두 장의 수신 간격이 120초 이내이고 둘 다 충분히 선명한 이상 소견일 때만 사건을 엽니다. 작업 변경이나 판독 실패 시 누적을 초기화합니다. [감시 로직](guardian/auto_vision.py) |
+| 휴대폰과 Mac이 같은 기록을 동시에 수정할 수 있습니다. | SQLite에 변경 버전을 저장하고 오래된 편집을 거절합니다. 두 기기에서 수정과 원복을 대조했습니다. [저장소](guardian/store.py) · [원격 API](guardian/remote_read.py) |
 
-Python 3.9 이상에서 아래 명령을 실행합니다. 모의·재생 화면은 프린터나 모델 없이 열립니다.
+## 실기에서 확인한 범위
 
-Run the following with Python 3.9 or later. The mock and replay views run without a printer or model.
+서버와 Mac은 **0.1.18**, iPhone은 **0.1.6 빌드 9**입니다. 아래는 개발 과정에서 각 기능을 확인한 결과입니다.
+
+| 검증 방식 | 결과 |
+| --- | --- |
+| 실제 P1S와 집 PC | 진행률 변화, 서로 다른 카메라 프레임 수신, 정상 출력의 로컬 Vision 판독을 확인했습니다. |
+| 실제 iPhone과 Mac | Wi-Fi를 끈 iPhone에서 진행률과 카메라를 확인했습니다. iPhone에서 바꾼 정비 시간이 Mac에서 탭을 다시 열었을 때 일치했습니다. |
+| 실제 잠금 화면 | printowl을 닫고 iPhone을 잠근 상태에서 ntfy **테스트 알림**을 확인했습니다. |
+| 합성 데이터와 모의 시각 | 반복 이상, 5분 간격 최대 6회 발송, 정상 확인, 중복 차단, 오래된 상태와 작업 변경을 시험했습니다. [감시 테스트](tests/test_auto_vision.py) · [알림 테스트](tests/test_ntfy_push.py) |
+| 남은 검증 | 실물 엉킴에 대한 오탐률·미탐률과 장비 자동 일시정지는 검증하지 않았습니다. microSD 인식만으로 읽기·쓰기 성공을 판정하지 않습니다. |
+
+**실제 P1S에는 제어 명령을 보내지 않습니다.** 30분이 지나도 출력을 자동으로 멈추지 않습니다. 알림을 받으면 영상을 확인하고 필요한 조작은 사용자가 Bambu Studio나 Bambu Handy에서 합니다. printowl은 무인 출력의 안전을 보장하지 않습니다.
+
+## 장비 없이 체험
+
+Python 3.9 이상과 Git이 있으면 프린터, Tailscale, 모델 없이 실행할 수 있습니다. 이미 내려받았다면 `printowl` 폴더에서 마지막 줄만 실행합니다. Windows에서는 `python3` 대신 `py -3`을 사용할 수 있습니다.
 
 ```sh
+git clone https://github.com/SHAWNLIM91/portfolio.git
+cd portfolio/printowl
 python3 -B -m guardian serve --port 8765 --db data/public-demo.sqlite3
 ```
 
-[정상 출력 · Normal print](http://127.0.0.1:8765/?view=print&scenario=mock-printing-normal) · [이상 알림 · Anomaly alert](http://127.0.0.1:8765/?scenario=mock-anomaly&auto_pause=off) · [합성 microSD 재생 · Synthetic microSD replay](http://127.0.0.1:8765/?view=preflight&scenario=replay-microsd-sample)
+터미널을 열어 둔 채 [정상 출력](http://127.0.0.1:8765/?view=print&scenario=mock-printing-normal) → [필라멘트 이상](http://127.0.0.1:8765/?scenario=mock-anomaly&auto_pause=off) → [microSD 오류 재생](http://127.0.0.1:8765/?view=preflight&scenario=replay-microsd-sample) 순으로 확인합니다. 브라우저에서는 `http://127.0.0.1:8765`의 **설정 → 테스트 도구**로도 들어갈 수 있습니다. 종료는 Ctrl+C입니다.
 
 ```sh
 python3 -B -m unittest discover -s tests
 ```
 
-<img src="assets/portfolio/mac-print-demo.png" alt="printowl Mac demo with synthetic data" width="740">
-<img src="assets/portfolio/iphone-print-demo.png" alt="printowl iPhone demo with synthetic data" width="260">
+## 실제 프린터로 사용하기
+
+1. [Windows 상시 서버](docs/ALWAYS_ON.md)를 P1S와 같은 집 네트워크에 둡니다. [Ubuntu](docs/UBUNTU.md) 또는 [집에 두는 Mac](docs/REMOTE_ACCESS.md)도 선택할 수 있습니다. 수집 서버는 한 대만 실행합니다.
+2. [Mac 앱과 iPhone 연결](docs/ALWAYS_ON.md#clients)에서 같은 서버 주소를 저장하고 셀룰러로 검사합니다.
+3. [로컬 Vision과 ntfy](docs/ALWAYS_ON.md#alerts)를 선택해서 구성합니다. 제3자 서비스의 동작과 전송 데이터는 [원격 연결 안내](docs/REMOTE_ACCESS.md)에 정리했습니다.
+
+이 저장소는 **소스와 빌드 도구**를 제공합니다. App Store 앱, 공증된 Mac 설치 파일, 본인 계정 설정은 포함하지 않습니다.
+
+## English
+
+**printowl** monitors one Bambu Lab P1S from macOS and iPhone. An always-on Windows PC on the printer’s LAN collects status and camera frames. The clients connect through Tailscale Serve. Python and SQLite keep job and maintenance history on the server. The Mac app uses AppKit and WebKit, and the iPhone app uses SwiftUI.
+
+For a local demo, run the commands [above](#장비-없이-체험) inside the checkout. For hardware use, [build the Windows installer](packaging/windows/build_install.py), follow the [home server guide](docs/ALWAYS_ON.md) and point both clients to the same private HTTPS URL.
+
+Cellular monitoring, normal-print inference, cross-device edits and a locked-screen ntfy test were verified on hardware. Repeated anomalies were simulated. The printer integration is read-only and automatic pause is disabled.

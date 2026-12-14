@@ -237,6 +237,10 @@ private struct MonitorScreen: View {
             await monitor.checkCompatibility(address: address, active: scenePhase == .active)
         }
         .task { await nativeAlerts.refreshRegistration(monitor: monitor) }
+        .onChange(of: PushReceipt.matchingAddress(selected: address, registered: nativeAlerts.registeredAddress),
+                  initial: true) { _, server in
+            PushReceipt.setServerAddress(server)
+        }
         .onChange(of: notificationKey, initial: true) {
             guard let key = notificationKey, let alert = monitor.visionAlert,
                   lastNotifiedIncident != key else { return }
@@ -492,6 +496,13 @@ private struct MonitorScreen: View {
                 if let time = displayTime(alert.receivedAt) {
                     Text("판독 프레임 수신 \(time)").font(.footnote).foregroundStyle(.secondary)
                 }
+                if let count = alert.sentReminders {
+                    Text("알림 발송 \(count)/6").font(.footnote).foregroundStyle(.secondary)
+                }
+                if alert.pauseBlockers?.contains("control_unverified") == true {
+                    Text("자동 일시정지 대기 · P1S 제어 확인 필요")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 if alert.reviewedNormal != nil {
                     Button("정상으로 표시") { reviewCandidate = alert }
                         .buttonStyle(.bordered)
@@ -619,7 +630,17 @@ private struct SectionPanel: View {
     @State private var actualPage = 1
     @State private var pageCount = 1
     @State private var addingSpool = false
+    @State private var editingHours = false
+    @State private var hasHourBaseline = false
+    @State private var recordsByID: [Int: MaintenanceRecord] = [:]
+    @State private var recordEditor: RecordEditorTarget?
     @State private var revision = 0
+
+    private struct RecordEditorTarget: Identifiable {
+        let record: MaintenanceRecord?
+
+        var id: Int { record?.id ?? 0 }
+    }
 
     private struct Reading: Equatable {
         let address: String
@@ -630,12 +651,24 @@ private struct SectionPanel: View {
         let revision: Int
     }
 
+    private func supports(_ capability: ServerCapability) -> Bool {
+        guard case let .supported(version) = compatibility else { return false }
+        return version.capabilities.contains(capability.rawValue)
+    }
+
+    private var needsServerUpdate: Bool {
+        if section == .maintenance, case .supported = compatibility {
+            return !supports(.maintenanceHours) || !supports(.maintenanceEdit)
+        }
+        return compatibility == .outdated && [.jobs, .materials, .maintenance].contains(section)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(section.title)
                 .font(.title2.weight(.bold))
                 .accessibilityAddTraits(.isHeader)
-            if compatibility == .outdated, [.jobs, .materials, .maintenance].contains(section) {
+            if needsServerUpdate {
                 ServerUpdateNotice(section: section, address: address, checking: checkingCompatibility) {
                     monitor.requestCompatibilityCheck()
                 }
@@ -683,8 +716,14 @@ private struct SectionPanel: View {
                     .foregroundStyle(.secondary)
                     .monitorCard()
             }
-            ForEach(Array((cards ?? []).enumerated()), id: \.offset) { _, card in
-                cardView(card)
+            ForEach(Array((cards ?? []).enumerated()), id: \.offset) { index, card in
+                cardView(card, showsHoursEditor: section == .maintenance && index == 0 && supports(.maintenanceHours))
+                if section == .maintenance, index == 0, supports(.maintenanceEdit) {
+                    Button { recordEditor = RecordEditorTarget(record: nil) } label: {
+                        Label("정비 기록 추가", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             }
             if section == .jobs, pageCount > 1, cards != nil {
                 HStack {
@@ -704,6 +743,12 @@ private struct SectionPanel: View {
         .sheet(isPresented: $addingSpool) {
             SpoolRegistration(address: address, monitor: monitor) { revision += 1 }
         }
+        .sheet(isPresented: $editingHours) {
+            MaintenanceHourEditor(address: address, monitor: monitor) { revision += 1 }
+        }
+        .sheet(item: $recordEditor) { target in
+            MaintenanceRecordEditor(address: address, monitor: monitor, initialRecord: target.record) { revision += 1 }
+        }
     }
 
     private func changePage(_ target: Int) {
@@ -717,7 +762,7 @@ private struct SectionPanel: View {
         return "\(pieces[0])년 \(number)월"
     }
 
-    private func cardView(_ card: ReadOnlySection.Card) -> some View {
+    private func cardView(_ card: ReadOnlySection.Card, showsHoursEditor: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(card.title)
@@ -735,27 +780,41 @@ private struct SectionPanel: View {
                 }
             }
             ForEach(Array(card.rows.enumerated()), id: \.offset) { _, row in
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(row.label)
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                        Spacer(minLength: 12)
-                        Text(row.value)
-                            .fixedSize()
+                HStack(alignment: .top, spacing: 8) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(row.label)
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                            Spacer(minLength: 12)
+                            Text(row.value)
+                                .fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(row.label).foregroundStyle(.secondary)
+                            Text(row.value)
+                        }
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(row.label).foregroundStyle(.secondary)
-                        Text(row.value)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                    if supports(.maintenanceEdit), let id = row.recordID, let record = recordsByID[id] {
+                        Button("수정") { recordEditor = RecordEditorTarget(record: record) }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("\(record.fields.part) \(row.label) 기록 수정")
                     }
                 }
                 .font(.subheadline)
-                .accessibilityElement(children: .combine)
             }
             ForEach(Array(card.notes.enumerated()), id: \.offset) { _, note in
                 Text(note)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            }
+            if showsHoursEditor {
+                Button { editingHours = true } label: {
+                    Label(hasHourBaseline ? "사용시간 수정" : "사용시간 입력", systemImage: "pencil")
+                }
+                .buttonStyle(.bordered)
             }
         }
         .monitorCard()
@@ -782,6 +841,9 @@ private struct SectionPanel: View {
                 let result = try await monitor.readSection(section, endpoint: endpoint, month: selectedMonth, page: page)
                 guard !Task.isCancelled else { return }
                 cards = result.cards
+                hasHourBaseline = result.baseline != nil
+                recordsByID = Dictionary((result.maintenanceRecords ?? []).map { ($0.id, $0) },
+                                         uniquingKeysWith: { first, _ in first })
                 months = result.months ?? []
                 serverMonth = result.selectedMonth
                 actualPage = result.page ?? 1
@@ -812,6 +874,314 @@ private struct SectionPanel: View {
             }
         }
         return cards == nil ? "printowl 서버 연결을 확인하세요." : "갱신에 실패해 마지막 조회를 표시합니다."
+    }
+}
+
+private enum MaintenanceDate {
+    static let timeZone = TimeZone(identifier: "Asia/Seoul") ?? .gmt
+    static let day = formatter("yyyy-MM-dd")
+    static let time = formatter("HH:mm")
+
+    private static func formatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = format
+        return formatter
+    }
+}
+
+private struct MaintenanceHourEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let address: String
+    let monitor: PrinterMonitor
+    let completed: () -> Void
+
+    @State private var hours = ""
+    @State private var date = Date()
+    @State private var source = "사용자 입력"
+    @State private var expectedID: Int?
+    @State private var loading = false
+    @State private var ready = false
+    @State private var saving = false
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent("누적 사용시간 (시간)") {
+                        TextField("시간 입력", text: $hours)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    DatePicker("기준일", selection: $date, displayedComponents: .date)
+                        .environment(\.timeZone, MaintenanceDate.timeZone)
+                    LabeledContent("시간 출처") {
+                        TextField("출처 입력", text: $source)
+                            .multilineTextAlignment(.trailing)
+                    }
+                } footer: {
+                    Text("입력한 누적 시간을 새 기준으로 저장합니다. 저장 후 관측한 출력 시간이 합산됩니다.")
+                }
+                .disabled(!ready || saving)
+                if loading { ProgressView("현재 사용시간 불러오는 중") }
+                if let problem {
+                    Text(problem).foregroundStyle(.orange)
+                    if !ready && !loading {
+                        Button("사용시간 다시 불러오기") { Task { await load() } }
+                    }
+                }
+            }
+            .navigationTitle("장비 사용시간")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("취소", role: .cancel) { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "저장 중" : "저장") { Task { await save() } }
+                        .disabled(!ready || saving)
+                }
+            }
+        }
+        .task { await load() }
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func load() async {
+        guard !loading, let endpoint = MonitorEndpoint(address) else { return }
+        loading = true
+        problem = nil
+        defer { loading = false }
+        do {
+            let result = try await monitor.readSection(.maintenance, endpoint: endpoint)
+            expectedID = result.baseline?.id
+            hours = (result.usageHours?.totalHours ?? result.baseline?.hours)?
+                .formatted(.number.grouping(.never).precision(.fractionLength(0...3))) ?? ""
+            date = .now
+            source = "사용자 입력"
+            ready = true
+        } catch MonitorError.httpStatus(401), MonitorError.httpStatus(403) {
+            problem = "Tailscale 로그인과 정비 기록 수정 권한을 확인하세요."
+        } catch {
+            problem = "사용시간을 불러오지 못했습니다. printowl 서버 연결을 확인하세요."
+        }
+    }
+
+    private func save() async {
+        guard ready, !saving, let endpoint = MonitorEndpoint(address) else { return }
+        let entry = hours.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = try? Double(entry, format: .number), value.isFinite, value >= 0 else {
+            problem = "누적 사용시간에 0 이상의 숫자를 입력하세요."
+            return
+        }
+        let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...120).contains(trimmedSource.unicodeScalars.count) else {
+            problem = "시간 출처를 120자 이내로 입력하세요."
+            return
+        }
+        problem = nil
+        saving = true
+        defer { saving = false }
+        do {
+            try await monitor.saveMaintenanceHours(value, asOf: MaintenanceDate.day.string(from: date), source: trimmedSource,
+                                                   expectedID: expectedID, endpoint: endpoint)
+            completed()
+            dismiss()
+        } catch MonitorError.httpStatus(409) {
+            ready = false
+            problem = "다른 화면에서 사용시간이 수정됐습니다. 최신 값을 다시 불러오세요."
+        } catch MonitorError.httpStatus(401), MonitorError.httpStatus(403) {
+            problem = "Tailscale 로그인과 정비 기록 수정 권한을 확인하세요."
+        } catch MonitorError.httpStatus(400) {
+            problem = "누적 사용시간, 기준일, 출처를 확인하세요."
+        } catch MonitorError.httpStatus(404), MonitorError.httpStatus(405) {
+            problem = "사용시간 수정을 지원하는 printowl 서버로 업데이트하세요."
+        } catch {
+            problem = "저장을 확인하지 못했습니다. 서버 연결을 확인한 뒤 다시 시도하세요."
+        }
+    }
+}
+
+private struct MaintenanceRecordEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let address: String
+    let monitor: PrinterMonitor
+    let initialRecord: MaintenanceRecord?
+    let completed: () -> Void
+
+    @State private var record: MaintenanceRecord?
+    @State private var part = ""
+    @State private var kind = "점검"
+    @State private var withDate = true
+    @State private var withTime = false
+    @State private var date = Date()
+    @State private var time = Date()
+    @State private var hours = ""
+    @State private var source = ""
+    @State private var note = ""
+    @State private var ready = false
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var previousFields: MaintenanceRecordFields?
+    @State private var requestID = UUID()
+
+    private static let kinds = ["점검", "청소", "교체", "조정", "고장 대응"]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Group {
+                    Section("부품과 작업") {
+                        LabeledContent("부품명") {
+                            TextField("부품 입력", text: $part).multilineTextAlignment(.trailing)
+                        }
+                        Picker("작업 유형", selection: $kind) {
+                            ForEach(Self.kinds, id: \.self) { Text($0) }
+                            if let storedKind = record?.fields.kind, !Self.kinds.contains(storedKind) {
+                                Text(storedKind).tag(storedKind)
+                            }
+                        }
+                    }
+                    Section("일시와 누적 사용시간") {
+                        Toggle("작업일 입력", isOn: $withDate)
+                        if withDate {
+                            DatePicker("작업일", selection: $date, displayedComponents: .date)
+                            Toggle("작업 시각 입력", isOn: $withTime)
+                            if withTime {
+                                DatePicker("작업 시각", selection: $time, displayedComponents: .hourAndMinute)
+                            }
+                        }
+                        LabeledContent("당시 누적시간 (시간)") {
+                            TextField("선택 입력", text: $hours)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        LabeledContent("시간 출처") {
+                            TextField("선택 입력", text: $source).multilineTextAlignment(.trailing)
+                        }
+                        .disabled(hours.isEmpty)
+                    }
+                    .environment(\.timeZone, MaintenanceDate.timeZone)
+                    Section("메모") {
+                        TextField("교체 부품이나 조치 내용", text: $note)
+                    }
+                }
+                .disabled(!ready || busy)
+                if let problem {
+                    Text(problem).foregroundStyle(.orange)
+                    if !ready, !busy, record != nil {
+                        Button("최신 정비 기록 불러오기") { Task { await reload() } }
+                    }
+                }
+            }
+            .navigationTitle(initialRecord == nil ? "정비 기록 추가" : "정비 기록 수정")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("취소", role: .cancel) { dismiss() }.disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("저장") { Task { await save() } }.disabled(!ready || busy)
+                }
+            }
+        }
+        .task { fill(initialRecord) }
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func fill(_ incoming: MaintenanceRecord?) {
+        record = incoming
+        let fields = incoming?.fields ?? MaintenanceRecordFields()
+        let knownDate = fields.performedOn.flatMap { MaintenanceDate.day.date(from: $0) }
+        let knownTime = fields.performedTime.flatMap { MaintenanceDate.time.date(from: $0) }
+        part = fields.part
+        kind = fields.kind
+        withDate = incoming == nil || knownDate != nil
+        withTime = knownTime != nil
+        date = knownDate ?? .now
+        time = knownTime ?? .now
+        hours = fields.hoursAt?.formatted(.number.grouping(.never).precision(.significantDigits(1...17))) ?? ""
+        source = fields.hoursSource ?? ""
+        note = fields.note ?? ""
+        ready = true
+    }
+
+    private func reload() async {
+        guard !busy, let id = record?.id, let endpoint = MonitorEndpoint(address) else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let current = try await monitor.readSection(.maintenance, endpoint: endpoint)
+            guard let latest = current.maintenanceRecords?.first(where: { $0.id == id }) else {
+                problem = "최신 목록에서 이 기록을 찾지 못했습니다. 정비 탭으로 돌아가 주세요."
+                return
+            }
+            fill(latest)
+            problem = nil
+        } catch {
+            problem = "정비 기록을 불러오지 못했습니다. printowl 서버 연결을 확인하세요."
+        }
+    }
+
+    private func save() async {
+        guard ready, !busy, let endpoint = MonitorEndpoint(address) else { return }
+        var fields = MaintenanceRecordFields()
+        fields.part = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        fields.kind = kind
+        fields.note = optionalText(note)
+        guard (1...120).contains(fields.part.unicodeScalars.count), (fields.note?.unicodeScalars.count ?? 0) <= 600 else {
+            problem = "부품명은 120자, 메모는 600자 이내로 입력하세요."
+            return
+        }
+        if let entry = optionalText(hours) {
+            guard let value = try? Double(entry, format: .number), value.isFinite, value >= 0 else {
+                problem = "당시 누적시간에는 0 이상의 숫자를 입력하세요."
+                return
+            }
+            fields.hoursAt = value
+            fields.hoursSource = optionalText(source)
+        }
+        guard (fields.hoursSource?.unicodeScalars.count ?? 0) <= 120 else {
+            problem = "시간 출처를 120자 이내로 입력하세요."
+            return
+        }
+        guard withDate || fields.hoursAt != nil else {
+            problem = "작업일 또는 당시 누적시간을 입력하세요."
+            return
+        }
+        fields.performedOn = withDate ? MaintenanceDate.day.string(from: date) : nil
+        fields.performedTime = withDate && withTime ? MaintenanceDate.time.string(from: time) : nil
+        if record == nil, fields != previousFields {
+            previousFields = fields
+            requestID = UUID()
+        }
+        busy = true
+        problem = nil
+        defer { busy = false }
+        do {
+            try await monitor.saveMaintenanceRecord(fields, editing: record, requestID: requestID, endpoint: endpoint)
+            completed()
+            dismiss()
+        } catch MonitorError.httpStatus(409) where record != nil {
+            ready = false
+            problem = "다른 화면에서 이 기록을 수정했습니다. 최신 기록을 불러오세요."
+        } catch MonitorError.httpStatus(401), MonitorError.httpStatus(403) {
+            problem = "Tailscale 로그인과 정비 기록 수정 권한을 확인하세요."
+        } catch MonitorError.httpStatus(400) {
+            problem = "부품명, 일시, 사용시간과 메모를 확인하세요."
+        } catch MonitorError.httpStatus(404), MonitorError.httpStatus(405) {
+            problem = "정비 기록 수정을 지원하는 printowl 서버로 업데이트하세요."
+        } catch {
+            problem = "저장을 확인하지 못했습니다. 서버 연결을 확인한 뒤 다시 시도하세요."
+        }
+    }
+
+    private func optionalText(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 
@@ -909,7 +1279,7 @@ private struct SpoolRegistration: View {
     }
 }
 
-/// Shown only when `GET /api/v1/version` returned 404, so the connected server predates this app.
+/// Shown when the connected server predates the features used by this screen.
 private struct ServerUpdateNotice: View {
     let section: PrintowlSection
     let address: String
@@ -927,7 +1297,7 @@ private struct ServerUpdateNotice: View {
         case .materials:
             return "iPhone에서 스풀 등록은 서버를 업데이트해야 저장됩니다. 현재 필라멘트 정보는 아래에 계속 표시합니다."
         case .maintenance:
-            return "부품별 정비 기록은 서버를 업데이트해야 표시됩니다. 현재 정비 정보는 아래에 계속 표시합니다."
+            return "정비 기록과 사용시간을 수정하려면 서버를 업데이트하세요. 현재 정비 정보는 아래에서 확인할 수 있습니다."
         default:
             return "일부 기능은 서버를 업데이트해야 사용할 수 있습니다."
         }

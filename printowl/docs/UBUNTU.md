@@ -2,15 +2,14 @@
 
 집에 있는 Ubuntu PC가 P1S의 상태 포트 `8883`과 카메라 포트 `6000`에 연결할 수 있어야 합니다. Ubuntu PC의 터미널에서 `python3 --version`으로 Python 3.9 이상인지 확인하세요. 설치와 설정은 printowl을 계속 실행할 Ubuntu 사용자로 진행합니다.
 
-## 배포 파일 설치
+## 소스에서 설치
 
-`printowl-0.1.11-server.tar.gz`를 Ubuntu로 옮깁니다. 묶음에 Python wheel, `packaging/linux/printowl.service`, 이 안내가 들어 있습니다. 릴리스에 체크섬이 있으면 압축을 풀기 전에 대조합니다. 압축을 푼 후 wheel과 `packaging` 폴더가 함께 보이는 최상위 폴더에서 이후 명령을 실행합니다. 별도로 받은 공개 소스와 같은 버전의 wheel을 써도 됩니다.
+이 안내는 Ubuntu 한 대에서 수집할 때 사용합니다. [집 서버와 클라이언트의 역할](ALWAYS_ON.md)을 먼저 확인하세요. 실제 상시 운영은 Windows에서 검증했고, Ubuntu용 서비스는 대상 PC에서 별도로 확인해야 합니다. 저장소를 내려받은 뒤 `portfolio/printowl` 폴더에서 실행하세요.
 
 ```bash
 install -d -m 700 "$HOME/.local/share/printowl" "$HOME/.config/printowl"
 python3 -m venv "$HOME/.local/share/printowl/venv"
-"$HOME/.local/share/printowl/venv/bin/python" -m pip install --no-index --no-deps \
-  ./printowl-0.1.11-py3-none-any.whl
+"$HOME/.local/share/printowl/venv/bin/python" -m pip install --no-deps .
 "$HOME/.local/share/printowl/venv/bin/printowl" --version
 ```
 
@@ -44,7 +43,7 @@ python3 -m venv "$HOME/.local/share/printowl/venv"
    ```json
    {
      "owner": "owner@example.com",
-     "hostname": "lenovo.example-tailnet.ts.net:8443",
+     "hostname": "home-pc.example-tailnet.ts.net:8443",
      "port": 8770
    }
    ```
@@ -57,7 +56,7 @@ python3 -m venv "$HOME/.local/share/printowl/venv"
 
 ## 서비스 실행과 P1S 확인
 
-Ubuntu의 `8765`, `8770` 포트에 이미 실행 중인 서비스가 있는지 확인합니다. 두 포트를 이 구성에 사용할 수 있으면 압축을 푼 최상위 폴더에서 사용자 서비스를 설치합니다. [systemd 서비스 매뉴얼](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)
+Ubuntu의 `8765`, `8770` 포트에 이미 실행 중인 서비스가 있는지 확인합니다. 두 포트를 이 구성에 사용할 수 있으면 소스의 `printowl` 폴더에서 사용자 서비스를 설치합니다. [systemd 서비스 매뉴얼](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)
 
 ```bash
 ss -ltn '( sport = :8765 or sport = :8770 )'

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 352" width="1120" height="352" role="img" aria-labelledby="title desc">
+  <title id="title">printowl 상시 서버 연결도</title>
+  <desc id="desc">집에 있는 Windows PC 한 대가 P1S의 상태와 카메라 영상을 수신한다. Tailscale Serve를 통해 Mac과 iPhone에서 같은 서버를 조회한다. 선택한 경우 ntfy로 경고 문구만 전송한다.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#182d30"/><stop offset="1" stop-color="#242032"/></linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path fill="#b1ecd4" d="M0 0 10 5 0 10z"/></marker>
+    <style>
+      text { font-family: -apple-system, 'Segoe UI', 'Apple SD Gothic Neo', Arial, sans-serif; text-anchor:middle; fill:#f7f8fc; font-size:24px; font-weight:650 }
+      .tag { font-size:15px; fill:#abebd4; letter-spacing:2px; font-weight:700 }
+      .detail { font-size:18px; fill:#d5dde2; font-weight:450 }
+      .link { stroke:#b1ecd4; stroke-width:2.5; marker-end:url(#arrow) }
+      .icon { fill:none; stroke:#a4eace; stroke-width:4; stroke-linejoin:round; stroke-linecap:round }
+    </style>
+  </defs>
+  <rect width="1120" height="352" rx="24" fill="url(#bg)"/>
+  <g fill="#13191f" fill-opacity=".44" stroke="#47625f">
+    <rect x="20" y="20" width="622" height="246" rx="16"/>
+    <rect x="848" y="20" width="252" height="246" rx="16" stroke="#625673"/>
+  </g>
+  <text x="126" y="56" class="tag">01 / HOME LAN</text>
+  <text x="505" y="56" class="tag">02 / SERVER</text>
+  <text x="974" y="56" class="tag" style="fill:#d5baff">03 / REMOTE</text>
+  <g class="icon">
+    <g transform="translate(85 78)">
+      <rect width="82" height="88" rx="9"/><path d="M11 24H71M11 11h24M68 11h1M13 74h56M39 24v11l6 7 6-7V24M25 73v-9l15-10 13 9v10"/>
+    </g>
+    <g transform="translate(442 85)">
+      <rect x="9" width="108" height="70" rx="7"/><path d="M0 79h126M47 79h32"/>
+      <path d="M24 38h13l8-17 13 31 10-21 7 7h26" stroke="#d2b1ff"/>
+    </g>
+    <g transform="translate(910 83)" style="stroke:#d2b1ff">
+      <rect x="0" y="0" width="105" height="63" rx="7"/><path d="M48 63v15M30 78h36"/>
+      <rect x="88" y="18" width="40" height="69" rx="7" fill="#21202c"/><path d="M104 78h9"/>
+    </g>
+  </g>
+  <text x="126" y="207">Bambu Lab P1S</text><text x="126" y="236" class="detail">상태 보고 · 카메라</text>
+  <path class="link" d="M225 127H380"/><text x="302" y="109" class="detail">MQTT · JPEG</text><text x="302" y="157" class="detail">TLS</text>
+  <text x="505" y="207">Windows PC</text><text x="505" y="236" class="detail">printowl · SQLite</text>
+  <path class="link" d="M662 127H828" marker-start="url(#arrow)"/>
+  <text x="745" y="109" class="detail">Tailscale Serve</text><text x="745" y="157" class="detail">HTTPS 8443</text>
+  <text x="974" y="207">Mac · iPhone</text><text x="974" y="236" class="detail">소유자 계정</text>
+  <circle cx="59" cy="309" r="6" fill="#b1ecd4"/>
+  <text class="detail" x="79" y="315" style="text-anchor:start">선택 기능</text>
+  <text class="detail" x="388" y="315">Ollama  ·  집 안에서 영상 판독</text>
+  <path d="M590 295v26" stroke="#625673"/>
+  <text class="detail" x="834" y="315">ntfy  ·  고정 경고 문구만 잠금 화면으로 전달</text>
+</svg>

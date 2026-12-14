@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from guardian import __version__
 from guardian.remote_read import make_remote_server
+from guardian.server import App
 from guardian.store import Store
 
 
@@ -21,6 +22,9 @@ FRAME = hashlib.sha256(JPEG).hexdigest()
 RECEIPT = "2026-12-10T03:00:00+00:00"
 SPOOL_PATH = "/api/v1/spools"
 VISION_PATH = "/api/v1/vision/normal"
+HOURS_PATH = "/api/v1/maintenance/hours"
+MAINTENANCE_PATH = "/api/v1/maintenance/records"
+MAINTENANCE_EDIT_PATH = "/api/v1/maintenance/records/edit"
 REQUEST_ID = "b9657cf5-c756-4b0c-977b-23ca3ea9304c"
 VISION_ID = "vision-loose-" + "a" * 24
 
@@ -96,6 +100,29 @@ class RemoteReadTests(unittest.TestCase):
         })
         self.assertEqual(json.loads(self.request("/api/v1/apns/status")[2]), {"configured": False})
 
+    def test_ntfy_setup_and_test_are_scoped_to_owner(self):
+        test_path = "/api/v1/ntfy/test"
+        setup_path = "/setup/ntfy"
+        self.assertEqual(self.request(setup_path)[0], 404)
+        self.assertEqual(self.request(test_path, method="POST")[0], 405)
+        sender = Mock(topic="printowl-" + "a" * 32)
+        sender.test.return_value = True
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame,
+                               port=0, ntfy_push=sender)
+        (_, self.handler), _ = server.call_args
+        self.assertEqual(self.request(setup_path, owner="guest@example.com")[0], 403)
+        status, head, setup = self.request(setup_path)
+        self.assertEqual((status, setup), (200, sender.topic.encode()))
+        self.assertIn(b"cache-control: no-store", head)
+        body_headers = ("Content-Type: application/json", "Content-Length: 2")
+        self.assertEqual(self.request(test_path, method="POST", headers=body_headers, body=b"{}")[0], 403)
+        sender.test.assert_not_called()
+        origin = f"Origin: https://{HOST}"
+        status, _, result = self.request(test_path, method="POST", headers=(*body_headers, origin), body=b"{}")
+        self.assertEqual((status, json.loads(result)), (200, {"accepted": True}))
+        sender.test.assert_called_once_with()
+
     def test_native_push_routes_use_owner_origin_and_fixed_test_recipient(self):
         phone = REQUEST_ID
         device_token = "e" * 64
@@ -122,6 +149,30 @@ class RemoteReadTests(unittest.TestCase):
         self.assertEqual(self.write("/api/v1/apns/unregister", {"registration_id": phone})[0], 200)
         push.unregister.assert_called_once_with(phone)
 
+    def test_native_push_receipt_requires_exact_owner_origin_and_token(self):
+        path = "/api/v1/apns/receipt"
+        token = "a" * 64
+        payload = {"receipt": token}
+        self.assertEqual(self.write(path, payload)[0], 405)
+        push = Mock()
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame, port=0,
+                               native_push=push)
+        (_, self.handler), _ = server.call_args
+        self.assertEqual(self.write(path, payload, owner=None)[0], 403)
+        self.assertEqual(self.write(path, payload, origin=None)[0], 403)
+        self.assertEqual(self.write(path, payload, origin="https://unexpected.example")[0], 403)
+        self.assertEqual(self.write(path + "?ignored=1", payload)[0], 405)
+        for invalid in ({"receipt": token, "slot": 1}, {"receipt": token.upper()}, {"receipt": f"{token}:"}):
+            self.assertEqual(self.write(path, invalid)[0], 400)
+        push.record_receipt.assert_not_called()
+        push.record_receipt.return_value = False
+        self.assertEqual(self.write(path, payload)[0], 404)
+        push.record_receipt.return_value = True
+        status, _, body = self.write(path, payload)
+        self.assertEqual((status, json.loads(body)), (200, {"accepted": True}))
+        push.record_receipt.assert_called_with(token)
+
     def test_jobs_month_and_page_use_the_owner_only_projection(self):
         view = Mock(return_value={"section": "jobs", "cards": [], "month": "2026-11", "page": 2,
                                 "page_count": 2, "months": [{"token": "2026-11", "secret": SECRET}, {"token": "bad"}]})
@@ -140,7 +191,9 @@ class RemoteReadTests(unittest.TestCase):
         self.envelope["print"]["filament"] = {"source": "ams", "ams_unit": 1, "ams_slot": 4, "color_hex": "AC4F33",
                                                 "material": "PETG", "printer_serial": SECRET}
         self.envelope["print"]["print_settings"] = {"source": "p1s-report", "speed_pct": 100, "preset": SECRET}
-        self.envelope["vision"]["alert"].update(reviewed_normal=False, reminder_number=3, pause_ready=False)
+        self.envelope["vision"]["alert"].update(reviewed_normal=False, reminder_number=3, pause_ready=False,
+                                                 sent_reminders=3, delivered_reminders=2, pause_blockers=["pause_disabled", SECRET,
+                                                     "awaiting_deadline", "pause_disabled", {"key": SECRET}])
         status, _, data = self.request("/api/v1/print")
         self.assertEqual(status, 200)
         self.assertNotIn(SECRET.encode(), data)
@@ -149,6 +202,14 @@ class RemoteReadTests(unittest.TestCase):
         self.assertEqual(result["print"]["print_settings"]["speed_pct"], 100)
         self.assertEqual(result["vision"]["alert"]["reminder_number"], 3)
         self.assertIs(result["vision"]["alert"]["pause_ready"], False)
+        self.assertEqual(result["vision"]["alert"]["sent_reminders"], 3)
+        self.assertEqual(result["vision"]["alert"]["delivered_reminders"], 2)
+        self.assertEqual(result["vision"]["alert"]["pause_blockers"], ["awaiting_deadline", "pause_disabled"])
+        self.envelope["vision"]["alert"].update(sent_reminders=7, delivered_reminders=True, pause_blockers=SECRET)
+        malformed = json.loads(self.request("/api/v1/print")[2])["vision"]["alert"]
+        self.assertNotIn("sent_reminders", malformed)
+        self.assertNotIn("delivered_reminders", malformed)
+        self.assertNotIn("pause_blockers", malformed)
 
     def write(self, path, payload=None, *, body=None, origin="https://" + HOST, content_type="application/json",
               headers=(), **options):
@@ -181,6 +242,87 @@ class RemoteReadTests(unittest.TestCase):
         self.assertEqual(self.write("/api/pause", {"incident_id": VISION_ID})[0], 405)
         register.assert_not_called()
         mark.assert_not_called()
+
+    def test_shared_hours_require_owner_origin_and_latest_revision(self):
+        store = Store()
+        self.addCleanup(store.close)
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame, port=0,
+                               views=App(store).remote_view, save_hours=store.save_hour_baseline)
+        (_, self.handler), _ = server.call_args
+        view = "/api/v1/views/maintenance"
+        self.assertIsNone(json.loads(self.request(view)[2])["baseline"])
+        self.assertIn("maintenance_hours", json.loads(self.request("/api/v1/version")[2])["capabilities"])
+        form = {"hours": 100, "as_of": "2026-12-13", "source": "사용자 입력", "expected_id": None}
+        for options in ({"owner": None}, {"origin": None}, {"origin": "https://example.com"}):
+            self.assertEqual(self.write(HOURS_PATH, form, **options)[0], 403)
+        for change in ({"hours": True}, {"hours": float("nan")}, {"hours": -1}, {"source": " "},
+                       {"as_of": "2026-02-30"}, {"expected_id": True}):
+            self.assertEqual(self.write(HOURS_PATH, dict(form, **change))[0], 400)
+        status, _, data = self.write(HOURS_PATH, form)
+        self.assertEqual(status, 200)
+        saved = json.loads(data)["baseline"]
+        self.assertEqual(set(saved), {"id", "hours", "as_of", "source"})
+        self.assertEqual(self.write(HOURS_PATH, form)[0], 200)
+        self.assertEqual(self.write(HOURS_PATH, dict(form, hours=101))[0], 409)
+        self.assertEqual(self.write(HOURS_PATH, dict(form, hours=101, expected_id=saved["id"]))[0], 200)
+        updated = json.loads(self.request(view)[2])
+        self.assertEqual(updated["baseline"]["hours"], 101)
+        self.assertEqual(updated["usage_hours"], {"total_hours": 101, "observed_hours": 0})
+
+    def test_undated_replacement_can_be_saved_once_and_keeps_known_hours(self):
+        store = Store()
+        self.addCleanup(store.close)
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame, port=0,
+                               views=App(store).remote_view, register_maintenance=store.register_remote_maintenance)
+        (_, self.handler), _ = server.call_args
+        record = {"part": "노즐", "kind": "교체", "hours_at": 100, "hours_source": "사용자 입력", "note": "0.4 mm"}
+        body = {"request_id": REQUEST_ID, "fields": record}
+        self.assertEqual(self.write(MAINTENANCE_PATH, body, owner=None)[0], 403)
+        for change in ({"hours_at": None}, {"performed_time": "14:00"}, {"hours_at": -5},
+                       {"performed_on": "2026-04-31"}, {"kind": "잘못된 종류"}):
+            self.assertEqual(self.write(MAINTENANCE_PATH, dict(body, fields=dict(record, **change)))[0], 400)
+        status, _, data = self.write(MAINTENANCE_PATH, body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.write(MAINTENANCE_PATH, body)[2], data)
+        self.assertEqual(self.write(MAINTENANCE_PATH, dict(body, fields=dict(record, hours_at=101)))[0], 409)
+        entry, = store.list_maintenance()
+        self.assertEqual((entry["performed_on"], entry["hours_at"]), ("", 100))
+        cards = json.loads(self.request("/api/v1/views/maintenance")[2])["cards"]
+        self.assertIn({"label": "최근 교체", "value": "날짜 미확인"}, cards[1]["rows"])
+        self.assertIn({"label": "교체 당시 사용시간", "value": "100시간 (사용자 입력)"}, cards[1]["rows"])
+
+    def test_existing_maintenance_edits_preserve_other_fields_and_reject_stale_versions(self):
+        store = Store()
+        self.addCleanup(store.close)
+        record_id = store.add_maintenance(part="노즐", kind="교체", performed_on="2026-12-01", performed_time="13:15",
+                                          hours_at=100, hours_source="사용자 입력", note="정품 노즐",
+                                          related_incident_id="incident-01")
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame, port=0,
+                               views=App(store).remote_view, register_maintenance=store.register_remote_maintenance,
+                               update_maintenance=store.update_maintenance)
+        (_, self.handler), _ = server.call_args
+        view_path = "/api/v1/views/maintenance"
+        before = json.loads(self.request(view_path)[2])
+        record, = before["maintenance_records"]
+        self.assertIn("maintenance_edit", json.loads(self.request("/api/v1/version")[2])["capabilities"])
+        self.assertEqual((record["id"], record["revision"]), (record_id, 1))
+        self.assertEqual(before["cards"][1]["rows"][-1]["record_id"], record_id)
+        form = {"maintenance_id": record_id, "expected_revision": 1,
+                "fields": {"performed_on": "2026-12-02", "performed_time": None, "hours_at": 101}}
+        self.assertEqual(self.write(MAINTENANCE_EDIT_PATH, form, owner=None)[0], 403)
+        self.assertEqual(self.write(MAINTENANCE_EDIT_PATH, form, origin=None)[0], 403)
+        status, _, response = self.write(MAINTENANCE_EDIT_PATH, form)
+        self.assertEqual((status, json.loads(response)), (200, {"maintenance_id": record_id, "revision": 2}))
+        self.assertEqual(self.write(MAINTENANCE_EDIT_PATH, form)[2], response)
+        self.assertEqual(self.write(MAINTENANCE_EDIT_PATH, dict(form, fields={"hours_at": 102}))[0], 409)
+        self.assertEqual(self.write(MAINTENANCE_EDIT_PATH, dict(form, maintenance_id=99))[0], 404)
+        self.assertEqual(self.write(MAINTENANCE_EDIT_PATH, dict(form, expected_revision=2,
+                                                                fields={"performed_on": None, "hours_at": None}))[0], 400)
+        after, = json.loads(self.request(view_path)[2])["maintenance_records"]
+        self.assertEqual(after, dict(record, revision=2, performed_on="2026-12-02", performed_time=None, hours_at=101))
 
     def test_spool_writes_validate_http_framing_and_input_before_callback(self):
         register = Mock(return_value=1)
@@ -295,8 +437,10 @@ class RemoteReadTests(unittest.TestCase):
         self.assertIn(b"cache-control: no-store", head)
         self.assertIn(b"/api/v1/print", body)
         self.assertIn(b"/api/v1/frame.jpg?frame=", body)
-        self.assertIn(b"/api/v1/views/preflight", body)
-        self.assertIn("설치 지역 외기".encode(), body)
+        for section in ("print", "dashboard", "preflight", "jobs", "materials", "maintenance", "settings"):
+            self.assertIn(f'href="#{section}"'.encode(), body)
+        self.assertIn(b"/api/v1/views/", body)
+        self.assertIn(b"/api/v1/maintenance/hours", body)
         self.assertNotIn(OWNER.encode(), body)
         status, head, body = self.request("/api/v1/print", headers=["Origin: https://" + HOST, "Sec-Fetch-Site: same-origin"])
         self.assertEqual(status, 200)

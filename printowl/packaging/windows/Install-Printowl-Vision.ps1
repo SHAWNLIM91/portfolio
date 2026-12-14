@@ -130,7 +130,7 @@ if ($camera.fresh -and -not $camera.vision.busy) {
         --data 'scenario=lan&view=print' "$dashboard/camera/vision"
     if ($LASTEXITCODE -eq 0) {
         Write-Host 'Testing one current P1S frame locally.'
-        while ($elapsed.Elapsed.TotalSeconds -lt 75) {
+        while ($elapsed.Elapsed.TotalSeconds -lt 195) {
             Start-Sleep -Seconds 2
             $camera = Invoke-RestMethod -Uri "$dashboard/api/camera" -TimeoutSec 5
             if (-not $camera.vision.busy -and $camera.vision.message -and $camera.vision.message -ne $oldMessage) {

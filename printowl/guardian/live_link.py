@@ -215,6 +215,9 @@ class LiveLink:
             del self.observations[:-self.window]
             self.reports_total += 1
             current = (self.report_state.job_id, self.report_state.fields.get("gcode_state"))
+            previous_report = self.last_report_at
+            continuous = (current == before and self._printing_since is not None and self.state == "receiving"
+                          and 0 < (at - datetime.fromisoformat(previous_report)).total_seconds() <= self.max_age)
             if current[1] != "RUNNING" or not current[0]:
                 self._printing_since = None
             elif (current != before or self._printing_since is None or self.state != "receiving"
@@ -224,6 +227,10 @@ class LiveLink:
             self._set_state("receiving")
             self.error = None
             changed = before != current
+        if continuous:
+            with self._store_gate:
+                if not self._store_closed:
+                    self.store.record_printing_interval(previous_report, at.isoformat())
         if changed or self._evaluation_due():
             self._safe_evaluate(at)
         return True

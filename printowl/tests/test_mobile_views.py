@@ -33,12 +33,12 @@ class MobileViewTests(unittest.TestCase):
     def test_maintenance_cards_keep_each_part_and_its_replacement_date(self):
         self.store.add_maintenance(part="특수 노즐", kind="교체", performed_on="2026-12-09", performed_time="21:10",
                                    hours_at="0", hours_source="장비 화면")
-        self.store.add_maintenance(part="특수 노즐", kind="청소", performed_on="2026-12-10", note="브러시 청소")
+        cleaning = self.store.add_maintenance(part="특수 노즐", kind="청소", performed_on="2026-12-10", note="브러시 청소")
         self.store.add_maintenance(part="PTFE 튜브", kind="점검", performed_on="2026-12-10")
         cards = {card["title"]: card for card in self.view("maintenance")["cards"]}
         self.assertIn({"label": "최근 교체", "value": "2026-12-09 21:10"}, cards["특수 노즐"]["rows"])
         self.assertIn({"label": "교체 당시 사용시간", "value": "0시간 (장비 화면)"}, cards["특수 노즐"]["rows"])
-        self.assertIn({"label": "2026-12-10", "value": "청소 · 브러시 청소"}, cards["특수 노즐"]["rows"])
+        self.assertIn({"label": "2026-12-10", "value": "청소 · 브러시 청소", "record_id": cleaning}, cards["특수 노즐"]["rows"])
         self.assertIn({"label": "최근 교체", "value": "교체 기록 없음"}, cards["PTFE 튜브"]["rows"])
 
     def test_real_history_and_materials_are_projected_without_fake_jobs(self):

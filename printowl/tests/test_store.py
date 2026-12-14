@@ -1,5 +1,6 @@
 """Persistence checks for spools, maintenance, hour baseline, jobs and attempts (AT-10/11/15/17 P0 scope)."""
 
+from datetime import datetime, timedelta
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -10,6 +11,49 @@ from guardian.store import Store, latest_replacement
 
 
 class StoreTests(unittest.TestCase):
+    def test_observed_hours_clip_to_baseline_and_ignore_repeated_intervals_after_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "store.sqlite3"
+            store = Store(path)
+            base = store.save_hour_baseline(100, "2026-12-13", "사용자 입력")
+            at = datetime.fromisoformat(base["created_at"])
+            prior = (at - timedelta(seconds=5)).isoformat()
+            plus_ten = (at + timedelta(seconds=10)).isoformat()
+            store.record_printing_interval(prior, plus_ten)
+            store.close()
+
+            reopened = Store(path)
+            try:
+                reopened.record_printing_interval(prior, plus_ten)
+                reopened.record_printing_interval(at.isoformat(), (at + timedelta(seconds=25)).isoformat())
+                self.assertEqual(reopened.hour_baseline()["observed_seconds"], 25)
+                updated = reopened.save_hour_baseline(101, "2026-12-13", "사용자 입력", expected_id=base["id"])
+                self.assertGreater(updated["id"], base["id"])
+                self.assertEqual(updated["observed_seconds"], 0)
+            finally:
+                reopened.close()
+
+    def test_microsd_checks_persist_independently_for_the_registered_device(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "store.sqlite3"
+            store = Store(path)
+            store.save_microsd_checks("first", read="confirmed", write="failed")
+            store.save_microsd_checks("first", write="unknown")
+            with self.assertRaises(ValueError):
+                store.save_microsd_checks("first", read="failed", write="unsupported")
+            store.close()
+
+            reopened = Store(path)
+            try:
+                checks = {check["operation"]: check for check in reopened.microsd_checks("first")}
+                self.assertEqual(checks["read"]["result"], "confirmed")
+                self.assertEqual(checks["write"]["result"], "unknown")
+                for check in checks.values():
+                    self.assertTrue(check["recorded_at"].endswith("+00:00"))
+                self.assertEqual(reopened.microsd_checks("another"), [])
+            finally:
+                reopened.close()
+
     def test_spool_and_maintenance_survive_restart_and_keep_missing_fields_empty(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "store.sqlite3"

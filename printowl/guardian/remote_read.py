@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-import base64
 from datetime import date
 import hashlib
 import json
 import math
 import re
+import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from guardian import __version__
 from guardian.job_months import valid_month
 from guardian.mobile_live import FRAME_ID, MEASUREMENTS
 from guardian.p1s_camera import MAX_JPEG_BYTES
+from guardian.remote_dashboard import _CSP, _PAGE
 from guardian.native_push import RegistrationLimitError, TestRateLimitError
-from guardian.store import SPOOL_FIELDS, SpoolRequestConflict
+from guardian.store import (
+    MAINTENANCE_FIELDS, MAINTENANCE_KINDS, SPOOL_FIELDS, HourBaselineConflict, MaintenanceConflict, RegistrationRequestConflict,
+    SpoolRequestConflict,
+)
 
 
 DEFAULT_PORT = 8770
@@ -23,7 +27,13 @@ _APNS_STATUS_PATH = "/api/v1/apns/status"
 _APNS_REGISTER_PATH = "/api/v1/apns/register"
 _APNS_UNREGISTER_PATH = "/api/v1/apns/unregister"
 _APNS_TEST_PATH = "/api/v1/apns/test"
-_APNS_WRITES = {_APNS_REGISTER_PATH, _APNS_UNREGISTER_PATH, _APNS_TEST_PATH}
+_APNS_RECEIPT_PATH = "/api/v1/apns/receipt"
+_APNS_WRITES = {_APNS_REGISTER_PATH, _APNS_UNREGISTER_PATH, _APNS_TEST_PATH, _APNS_RECEIPT_PATH}
+_NTFY_STATUS_PATH = "/api/v1/ntfy/status"
+_NTFY_TEST_PATH = "/api/v1/ntfy/test"
+_NTFY_SETUP_PATH = "/setup/ntfy"
+_PAUSE_BLOCKERS = ("not_printing", "reviewed_normal", "awaiting_deadline", "insufficient_sends", "pause_disabled",
+                   "control_unverified")
 _REMOTE_CAPABILITIES = ("job_months", "spool_registration", "part_maintenance", "active_filament",
                         "vision_review", "native_push")
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -40,10 +50,13 @@ _PRINT_TEXT = ("source", "scenario", "job_name", "job_state", "status_received_a
 _CAMERA_TEXT = ("state", "status_label", "received_at")
 _VISION_ALERT_TEXT = ("id", "title", "detail", "received_at")
 _SPOOL_PATH = "/api/v1/spools"
+_HOURS_PATH = "/api/v1/maintenance/hours"
+_MAINTENANCE_PATH = "/api/v1/maintenance/records"
+_MAINTENANCE_EDIT_PATH = "/api/v1/maintenance/records/edit"
 _VISION_NORMAL_PATH = "/api/v1/vision/normal"
 _WRITE_LIMIT = 16 * 1024
 _JSON_CONTENT = re.compile(r"application/json(?:\s*;\s*charset=utf-8)?", re.IGNORECASE)
-_SPOOL_REQUEST_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_REQUEST_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _VISION_INCIDENT_ID = re.compile(r"vision-loose-[0-9a-f]{24}")
 
 
@@ -61,6 +74,10 @@ def _number(value):
     return None
 
 
+def _positive_sqlite_int(value):
+    return type(value) is int and 0 < value < 2 ** 63
+
+
 def _unique_json_object(pairs):
     result = {}
     for key, value in pairs:
@@ -74,7 +91,7 @@ def _spool_request(data):
     if set(data) != {"request_id", "fields"}:
         raise ValueError("invalid registration request")
     request_id, fields = data["request_id"], data["fields"]
-    if (not isinstance(request_id, str) or not _SPOOL_REQUEST_ID.fullmatch(request_id)
+    if (not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id)
             or not isinstance(fields, dict) or fields.keys() - set(SPOOL_FIELDS)):
         raise ValueError("invalid registration request")
     values = {}
@@ -104,6 +121,81 @@ def _spool_request(data):
     if not values:
         raise ValueError("no spool fields supplied")
     return request_id, values
+
+
+def _hours(value):
+    if type(value) not in (int, float):
+        raise ValueError("hours must be numeric")
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("hours must be nonnegative and finite")
+    return value or 0.0
+
+
+def _hours_request(data):
+    if set(data) != {"hours", "as_of", "source", "expected_id"}:
+        raise ValueError("invalid hour baseline request")
+    hours = _hours(data["hours"])
+    as_of, source, expected_id = data["as_of"], data["source"], data["expected_id"]
+    if (not isinstance(as_of, str) or date.fromisoformat(as_of).isoformat() != as_of
+            or not isinstance(source, str) or not _text(source.strip(), _VIEW_LABEL_LENGTH)
+            or (expected_id is not None and not _positive_sqlite_int(expected_id))):
+        raise ValueError("invalid hour baseline date, source or revision")
+    return hours, as_of, source.strip(), expected_id
+
+
+def _maintenance_fields(fields, *, editing=False):
+    if not isinstance(fields, dict) or not fields or fields.keys() - set(MAINTENANCE_FIELDS):
+        raise ValueError("invalid maintenance fields")
+    values = {}
+    for key, raw in fields.items():
+        if raw is None:
+            if editing:
+                values[key] = None
+            continue
+        if key == "hours_at":
+            values[key] = _hours(raw)
+            continue
+        if not isinstance(raw, str):
+            raise ValueError("invalid maintenance field")
+        value = raw.strip()
+        if not value:
+            if editing:
+                values[key] = None
+            continue
+        if _text(value, 600 if key == "note" else _VIEW_LABEL_LENGTH) is None:
+            raise ValueError("invalid maintenance field")
+        if key == "performed_on" and date.fromisoformat(value).isoformat() != value:
+            raise ValueError("invalid maintenance date")
+        if key == "performed_time" and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) is None:
+            raise ValueError("invalid maintenance time")
+        values[key] = value
+    if ("part" in values and not values["part"]) or ("kind" in values and values["kind"] not in MAINTENANCE_KINDS):
+        raise ValueError("invalid maintenance part or kind")
+    return values
+
+
+def _maintenance_request(data):
+    if set(data) != {"request_id", "fields"}:
+        raise ValueError("invalid maintenance request")
+    request_id = data["request_id"]
+    if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
+        raise ValueError("invalid maintenance request ID")
+    values = _maintenance_fields(data["fields"])
+    if not values.get("part") or not values.get("kind"):
+        raise ValueError("maintenance part and kind are required")
+    if not values.get("performed_on") and ("hours_at" not in values or values.get("performed_time")):
+        raise ValueError("the maintenance date or usage hours are required")
+    if "hours_at" not in values:
+        values.pop("hours_source", None)
+    return request_id, values
+
+
+def _maintenance_edit_request(data):
+    if (set(data) != {"maintenance_id", "expected_revision", "fields"}
+            or not _positive_sqlite_int(data["maintenance_id"]) or not _positive_sqlite_int(data["expected_revision"])):
+        raise ValueError("invalid maintenance edit request")
+    return data["maintenance_id"], data["expected_revision"], _maintenance_fields(data["fields"], editing=True)
 
 
 def _texts(source, fields):
@@ -149,6 +241,14 @@ def _project_snapshot(envelope):
         alert_view.update(reviewed_normal=alert["reviewed_normal"],
                           reminder_number=reminder if type(reminder) is int and 1 <= reminder <= 6 else None,
                           pause_ready=alert.get("pause_ready") is True)
+    if alert_view:
+        for key in ("sent_reminders", "delivered_reminders"):
+            count = alert.get(key)
+            if type(count) is int and 0 <= count <= 6:
+                alert_view[key] = count
+        blockers = alert.get("pause_blockers")
+        if isinstance(blockers, (tuple, list)):
+            alert_view["pause_blockers"] = [code for code in _PAUSE_BLOCKERS if code in blockers]
     return {
         "version": 1,
         "print": view,
@@ -176,7 +276,10 @@ def _project_view_card(card):
             label = _text(row.get("label"), _VIEW_LABEL_LENGTH)
             value = _text(row.get("value"))
             if label and value:
-                rows.append({"label": label, "value": value})
+                projected = {"label": label, "value": value}
+                if _positive_sqlite_int(row.get("record_id")):
+                    projected["record_id"] = row["record_id"]
+                rows.append(projected)
     source_notes = card.get("notes")
     notes = []
     if isinstance(source_notes, list):
@@ -209,11 +312,41 @@ def _project_view(envelope, section):
         result["selected_month"] = data["month"] if valid_month(data.get("month")) else None
         result["page"] = _number(data.get("page"))
         result["page_count"] = _number(data.get("page_count"))
+    if section == "maintenance" and "baseline" in data:
+        result["baseline"] = _project_hour_baseline(data["baseline"])
+        usage = _mapping(data.get("usage_hours"))
+        result["usage_hours"] = {key: _number(usage.get(key)) for key in ("total_hours", "observed_hours")} if usage else None
+    if section == "maintenance" and isinstance(data.get("maintenance_records"), list):
+        result["maintenance_records"] = [record for raw in data["maintenance_records"][:580]
+                                         if (record := _project_maintenance_record(raw))]
     return result
 
 
+def _project_hour_baseline(value):
+    if not isinstance(value, dict) or not _positive_sqlite_int(value.get("id")):
+        return None
+    return {"id": value["id"], "hours": _number(value.get("hours")), "as_of": _text(value.get("as_of"), 10),
+            "source": _text(value.get("source"), _VIEW_LABEL_LENGTH)}
+
+
+def _project_maintenance_record(value):
+    data = _mapping(value)
+    if not _positive_sqlite_int(data.get("id")) or not _positive_sqlite_int(data.get("revision")):
+        return None
+    part, kind = (_text(data.get(key), _VIEW_LABEL_LENGTH) for key in ("part", "kind"))
+    if not part or not kind:
+        return None
+    return {"id": data["id"], "revision": data["revision"], "part": part, "kind": kind,
+            "performed_on": _text(data.get("performed_on"), 10) or None,
+            "performed_time": _text(data.get("performed_time"), 5) or None,
+            "hours_at": _number(data.get("hours_at")), "note": _text(data.get("note")),
+            "hours_source": _text(data.get("hours_source"), _VIEW_LABEL_LENGTH),
+            "related_incident_id": _text(data.get("related_incident_id"), _VIEW_LABEL_LENGTH)}
+
+
 def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, views=None, register_spool=None,
-                       mark_vision_normal=None, native_push=None):
+                       mark_vision_normal=None, native_push=None, ntfy_push=None, save_hours=None,
+                       register_maintenance=None, update_maintenance=None):
     """Bind to localhost. Serve authenticates the viewer and replaces identity headers."""
     if (not isinstance(owner, str) or not 1 <= len(owner) <= 254
             or not owner.isascii() or not owner.isprintable() or " " in owner or "," in owner):
@@ -222,9 +355,17 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
         raise ValueError("the Tailscale Serve DNS name or its :8443 authority is required")
     origin = f"https://{hostname}"
     write_paths = {path for path, callback in ((_SPOOL_PATH, register_spool),
-                                                (_VISION_NORMAL_PATH, mark_vision_normal)) if callback is not None}
+                                                (_VISION_NORMAL_PATH, mark_vision_normal),
+                                                (_HOURS_PATH, save_hours),
+                                                (_MAINTENANCE_PATH, register_maintenance),
+                                                (_MAINTENANCE_EDIT_PATH, update_maintenance)) if callback is not None}
+    capabilities = _REMOTE_CAPABILITIES + (("maintenance_hours",) if save_hours is not None else ())
+    if register_maintenance is not None and update_maintenance is not None:
+        capabilities += ("maintenance_edit",)
     if native_push is not None:
         write_paths |= _APNS_WRITES
+    if ntfy_push is not None:
+        write_paths.add(_NTFY_TEST_PATH)
 
     class RemoteHandler(BaseHTTPRequestHandler):
         timeout = 10
@@ -291,10 +432,16 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 return
             raw_path = self.requestline.split()[1]
             if raw_path == "/api/v1/version":
-                self._send_json(lambda: {"version": __version__, "capabilities": _REMOTE_CAPABILITIES})
+                self._send_json(lambda: {"version": __version__, "capabilities": capabilities})
                 return
             if raw_path == _APNS_STATUS_PATH:
                 self._send_json(lambda: {"configured": native_push is not None})
+                return
+            if raw_path == _NTFY_STATUS_PATH:
+                self._send_json(lambda: {"configured": ntfy_push is not None})
+                return
+            if raw_path == _NTFY_SETUP_PATH and ntfy_push is not None:
+                self._reply(200, ntfy_push.topic.encode("ascii"))
                 return
             match = _FRAME_QUERY.fullmatch(self.path)
             if match:
@@ -359,12 +506,34 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 return
             if path == _SPOOL_PATH:
                 self._register_spool(data)
+            elif path == _HOURS_PATH:
+                self._save_hours(data)
+            elif path == _MAINTENANCE_PATH:
+                self._register_maintenance(data)
+            elif path == _MAINTENANCE_EDIT_PATH:
+                self._update_maintenance(data)
             elif path == _VISION_NORMAL_PATH:
                 self._mark_vision_normal(data)
+            elif path == _NTFY_TEST_PATH:
+                self._test_ntfy(data)
             else:
                 self._apns_action(path, data)
 
+        def _test_ntfy(self, data):
+            if data:
+                self._reply(400)
+                return
+            try:
+                accepted = ntfy_push.test()
+            except (OSError, sqlite3.Error):
+                self._reply(503)
+                return
+            self._send_json(lambda: {"accepted": accepted})
+
         def _apns_action(self, path, data):
+            if path == _APNS_RECEIPT_PATH:
+                self._record_apns_receipt(data)
+                return
             allowed = {"registration_id", "device_token"} if path == _APNS_REGISTER_PATH else {"registration_id"}
             if set(data) != allowed:
                 self._reply(400)
@@ -395,6 +564,21 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 return
             self._send_json(lambda: {"accepted": True})
 
+        def _record_apns_receipt(self, data):
+            receipt = data.get("receipt")
+            if set(data) != {"receipt"} or not isinstance(receipt, str) or re.fullmatch(r"[a-f0-9]{64}", receipt) is None:
+                self._reply(400)
+                return
+            try:
+                accepted = native_push.record_receipt(receipt)
+            except Exception:
+                self._reply(503)
+                return
+            if accepted is not True:
+                self._reply(404)
+                return
+            self._send_json(lambda: {"accepted": True})
+
         def _register_spool(self, data):
             try:
                 request_id, values = _spool_request(data)
@@ -412,6 +596,64 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 self._reply(503)
                 return
             self._send_json(lambda: {"spool_id": spool_id})
+
+        def _save_hours(self, data):
+            try:
+                hours, as_of, source, expected_id = _hours_request(data)
+            except (ValueError, OverflowError):
+                self._reply(400)
+                return
+            try:
+                baseline = _project_hour_baseline(save_hours(hours, as_of, source, expected_id=expected_id))
+                if baseline is None:
+                    raise ValueError("invalid baseline result")
+            except HourBaselineConflict:
+                self._reply(409)
+                return
+            except Exception:
+                self._reply(503)
+                return
+            self._send_json(lambda: {"baseline": baseline})
+
+        def _register_maintenance(self, data):
+            try:
+                request_id, values = _maintenance_request(data)
+            except (ValueError, OverflowError):
+                self._reply(400)
+                return
+            try:
+                maintenance_id = register_maintenance(request_id, values)
+                if type(maintenance_id) is not int or maintenance_id <= 0:
+                    raise ValueError("invalid maintenance result")
+            except RegistrationRequestConflict:
+                self._reply(409)
+                return
+            except Exception:
+                self._reply(503)
+                return
+            self._send_json(lambda: {"maintenance_id": maintenance_id})
+
+        def _update_maintenance(self, data):
+            try:
+                maintenance_id, revision, values = _maintenance_edit_request(data)
+            except (ValueError, OverflowError):
+                self._reply(400)
+                return
+            try:
+                saved = update_maintenance(maintenance_id, revision, values)
+            except MaintenanceConflict:
+                self._reply(409)
+                return
+            except ValueError:
+                self._reply(400)
+                return
+            except Exception:
+                self._reply(503)
+                return
+            if saved is None:
+                self._reply(404)
+                return
+            self._send_json(lambda: {"maintenance_id": maintenance_id, "revision": saved})
 
         def _mark_vision_normal(self, data):
             incident_id = data.get("incident_id")
@@ -432,235 +674,3 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
         do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_CONNECT = do_TRACE = _deny_method
 
     return ThreadingHTTPServer(("127.0.0.1", port), RemoteHandler)
-
-
-_STYLE = """
-:root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; color: #fff; }
-body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at top, #313136, #1c1c1e 75%); }
-main { width: min(760px, calc(100% - 2.5rem)); margin: auto; padding: 2.5rem 0; }
-header { display: flex; justify-content: space-between; align-items: center; gap: .6rem; margin: 0 0 1.25rem; }
-h1, h2, p { margin: 0; }
-h1 { font-size: 1.6rem; }
-h2 { font-size: 1rem; overflow-wrap: anywhere; }
-section { padding: 1.2rem; border-radius: 1rem; border: 1px solid #49494e; background: #28282a; margin-bottom: 1rem; }
-#connection, #status, #camera-status { color: #cdcbd2; overflow-wrap: anywhere; }
-#percentage { font-size: 2.5rem; font-weight: 700; margin-top: .25rem; }
-progress { width: 100%; height: .65rem; display: block; margin: .25rem 0 .75rem; accent-color: #9c59ff; }
-#camera { padding: 0; overflow: hidden; }
-#camera h2, #camera-status { margin: .75rem 1.2rem; }
-img { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; display: block; background: #151517; }
-img[hidden] { display: none; }
-#vision p { margin-top: .4rem; }
-#vision.alert { border-color: #be96ff; background: #322440; }
-#weather-status, #weather-notes { color: #cdcbd2; margin-top: .4rem; }
-#weather-status[data-tone="ok"] { color: #caa8ff; }
-#weather-status[data-tone="warn"], #weather-status[data-tone="bad"] { color: #ffc789; }
-#weather-readings { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .25rem 1rem; margin: .65rem 0 0; }
-#weather-readings dt { color: #cdcbd2; }
-#weather-readings dd { margin: 0; overflow-wrap: anywhere; }
-#weather-readings:empty, #weather-notes:empty { display: none; }
-"""
-
-_SCRIPT = """
-const byID = id => document.getElementById(id);
-const progress = byID('progress');
-const frameHoldMs = 8000;
-let image = byID('frame');
-let frameId = null;
-let frameURL = null;
-let frameReceivedAt = null;
-let frameShownAt = 0;
-let frameExpiry = null;
-
-function cancelFrameExpiry() {
-  clearTimeout(frameExpiry);
-  frameExpiry = null;
-}
-
-function releaseFrame() {
-  cancelFrameExpiry();
-  image.hidden = true;
-  image.removeAttribute('src');
-  if (frameURL) URL.revokeObjectURL(frameURL);
-  frameURL = null;
-  frameId = null;
-  frameReceivedAt = null;
-}
-
-function showPendingFrame() {
-  const remaining = frameHoldMs - (performance.now() - frameShownAt);
-  if (!frameURL || remaining <= 0) {
-    releaseFrame();
-    byID('camera-status').textContent = '카메라 프레임 갱신 중';
-    return;
-  }
-  byID('camera-status').textContent = `마지막 수신 ${receipt(frameReceivedAt)} · 새 프레임 대기 중`;
-  if (frameExpiry === null) {
-    frameExpiry = setTimeout(() => {
-      frameExpiry = null;
-      showPendingFrame();
-    }, Math.ceil(remaining));
-  }
-}
-
-function receipt(value) {
-  const date = new Date(value);
-  return value && !Number.isNaN(date.valueOf()) ? date.toLocaleTimeString('ko-KR') : '미수신';
-}
-
-function renderStatus(print) {
-  const status = { PRINTING: '출력 중', PAUSED: '일시정지', COMPLETED: '완료',
-    IDLE: '대기', FAILED: '출력 실패', CANCELED: '취소됨' };
-  byID('job').textContent = print.job_name || 'Bambu Lab P1S';
-  byID('percentage').textContent = Number.isFinite(print.progress_pct) ? `${print.progress_pct}%` : '—';
-  if (Number.isFinite(print.progress_pct)) progress.value = print.progress_pct;
-  else progress.removeAttribute('value');
-  const parts = [print.status_fresh ? status[print.job_state] || '상태 확인 중' : '상태 갱신 지연'];
-  if (print.status_fresh && Number.isFinite(print.remaining_min)) parts.push(`남은 시간 ${print.remaining_min}분`);
-  if (Number.isFinite(print.layer) && Number.isFinite(print.total_layers)) parts.push(`레이어 ${print.layer} / ${print.total_layers}`);
-  parts.push(`마지막 수신 ${receipt(print.status_received_at)}`);
-  byID('status').textContent = parts.join(' · ');
-}
-
-function renderVision(vision) {
-  const alert = vision.alert;
-  const reviewedNormal = alert?.reviewed_normal === true;
-  byID('vision').classList.toggle('alert', Boolean(alert) && !reviewedNormal);
-  byID('vision-title').textContent = reviewedNormal ? '사용자가 정상으로 확인함' : alert?.title || '자동 비전 감시';
-  const states = { monitoring: '카메라 프레임 감시 중', waiting: '감시할 출력 대기 중', analyzing: '프레임 판독 중',
-    unavailable: '비전 감시 연결 확인 필요', disabled: '자동 감시 꺼짐' };
-  byID('vision-detail').textContent = reviewedNormal ? '이 경고의 반복 알림을 종료했습니다.' : alert?.detail || (vision.observation ? `모델 소견 · ${vision.observation}` :
-    states[vision.state] || '감시 상태 확인 중');
-}
-
-async function renderCamera(camera) {
-  if (!camera.fresh || !camera.frame_id) {
-    releaseFrame();
-    byID('camera-status').textContent = camera.status_label || '카메라 프레임 미수신';
-    return;
-  }
-  if (camera.frame_id !== frameId) {
-    showPendingFrame();
-    const response = await fetch(`/api/v1/frame.jpg?frame=${encodeURIComponent(camera.frame_id)}`,
-      { cache: 'no-store', signal: AbortSignal.timeout(4000) });
-    if (response.status === 401 || response.status === 403) {
-      releaseFrame();
-      byID('camera-status').textContent = '카메라 연결 끊김';
-      return;
-    }
-    if (!response.ok) return;
-    const nextURL = URL.createObjectURL(await response.blob());
-    const nextImage = new Image();
-    nextImage.id = image.id;
-    nextImage.alt = image.alt;
-    nextImage.src = nextURL;
-    try {
-      await nextImage.decode();
-    } catch (error) {
-      URL.revokeObjectURL(nextURL);
-      throw error;
-    }
-    image.replaceWith(nextImage);
-    image = nextImage;
-    if (frameURL) URL.revokeObjectURL(frameURL);
-    frameURL = nextURL;
-    frameId = camera.frame_id;
-    frameReceivedAt = camera.received_at;
-    frameShownAt = performance.now();
-  }
-  cancelFrameExpiry();
-  byID('camera-status').textContent = `마지막 수신 ${receipt(camera.received_at)}`;
-}
-
-async function poll() {
-  try {
-    const response = await fetch('/api/v1/print', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
-    if (!response.ok) throw new Error('status unavailable');
-    const data = await response.json();
-    byID('connection').textContent = '원격 연결됨';
-    renderStatus(data.print);
-    renderVision(data.vision);
-    try {
-      await renderCamera(data.print.camera);
-    } catch {
-      showPendingFrame();
-    }
-  } catch {
-    releaseFrame();
-    byID('connection').textContent = '원격 연결 끊김';
-    byID('status').textContent = '마지막으로 확인한 출력 정보';
-    byID('camera-status').textContent = '카메라 연결 끊김';
-    byID('vision-title').textContent = '자동 비전 감시';
-    byID('vision').classList.remove('alert');
-    byID('vision-detail').textContent = '자동 감시 상태 미수신';
-  } finally {
-    setTimeout(poll, 2000);
-  }
-}
-
-function weatherElement(tag, value) {
-  const element = document.createElement(tag);
-  element.textContent = value;
-  return element;
-}
-
-async function pollWeather() {
-  const status = byID('weather-status');
-  const readings = byID('weather-readings');
-  const notes = byID('weather-notes');
-  try {
-    const response = await fetch('/api/v1/views/preflight',
-      { cache: 'no-store', signal: AbortSignal.timeout(6000) });
-    if (!response.ok) throw new Error('weather unavailable');
-    const data = await response.json();
-    const card = data.cards.find(item => item.title === byID('weather-title').textContent);
-    if (!card) throw new Error('weather card unavailable');
-    status.textContent = card.status || '외기 정보 확인 중';
-    status.dataset.tone = card.tone || 'neutral';
-    readings.replaceChildren(...card.rows.flatMap(row =>
-      [weatherElement('dt', row.label), weatherElement('dd', row.value)]));
-    notes.replaceChildren(...card.notes.map(note => weatherElement('p', note)));
-  } catch {
-    status.textContent = '외기 정보 조회 불가';
-    status.dataset.tone = 'bad';
-    readings.replaceChildren();
-    notes.replaceChildren();
-  } finally {
-    setTimeout(pollWeather, 60000);
-  }
-}
-
-poll();
-pollWeather();
-"""
-
-_PAGE = f"""<!doctype html>
-<html lang="ko">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>printowl · 원격 모니터</title>
-<style>{_STYLE}</style>
-<main>
-  <header><h1>printowl</h1><p id="connection" role="status">연결 확인 중</p></header>
-  <section id="vision" aria-live="polite"><h2 id="vision-title">자동 비전 감시</h2><p id="vision-detail">감시 상태 확인 중</p></section>
-  <section aria-label="출력 상태">
-    <h2 id="job">Bambu Lab P1S</h2><p id="percentage">—</p>
-    <progress id="progress" aria-label="출력 진행률" max="100"></progress><p id="status">상태 확인 중</p>
-  </section>
-  <section id="camera"><h2>P1S 카메라</h2><img id="frame" alt="P1S 카메라의 최신 프레임" hidden><p id="camera-status">카메라 확인 중</p></section>
-  <section aria-labelledby="weather-title"><h2 id="weather-title">설치 지역 외기</h2><p id="weather-status" role="status">외기 정보 확인 중</p><dl id="weather-readings"></dl><div id="weather-notes"></div></section>
-</main>
-<script>{_SCRIPT}</script>
-</html>
-""".encode("utf-8")
-
-
-def _csp_hash(value):
-    return base64.b64encode(hashlib.sha256(value.encode("utf-8")).digest()).decode("ascii")
-
-
-_CSP = (
-    "default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'; "
-    f"style-src 'sha256-{_csp_hash(_STYLE)}'; script-src 'sha256-{_csp_hash(_SCRIPT)}'; "
-    "connect-src 'self'; img-src blob:"
-)

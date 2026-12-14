@@ -5,7 +5,7 @@ from itertools import islice
 from guardian.dashboard_observation import local_time
 from guardian.dashboard_overview import overview_alert
 from guardian.dashboard_print import JOB_LABELS
-from guardian.dashboard_sdcard import storage_summary
+from guardian.dashboard_sdcard import manual_storage_summary, storage_summary
 from guardian.job_months import by_month, select_month
 from guardian.mobile_live import mobile_snapshot
 from guardian.store import latest_replacement, maintenance_datetime
@@ -120,9 +120,17 @@ def storage_history(store):
 
 def _maintenance(store):
     baseline = store.hour_baseline()
-    cards = [_card("장비 사용시간", (("기준값", _measure(baseline["hours"], "시간")),
-                                    ("기준일", baseline["as_of"]), ("출처", baseline["source"]))) if baseline else
-             _card("장비 사용시간", notes=("기록된 누적시간 기준값이 없습니다.",))]
+    usage = None
+    if baseline:
+        observed = baseline["observed_seconds"] / 3600
+        usage = {"total_hours": baseline["hours"] + observed, "observed_hours": observed}
+        cards = [_card("장비 사용시간", (("누적 사용시간", f"{usage['total_hours']:.2f}시간"),
+                                        ("기준값", _measure(baseline["hours"], "시간")), ("기준일", baseline["as_of"]),
+                                        ("출처", baseline["source"]), ("기준 저장 후 관측", f"{observed:.2f}시간")),
+                       notes=("연속으로 확인된 출력 시간만 합산합니다.",))]
+    else:
+        cards = [_card("장비 사용시간", notes=("기록된 누적시간 기준값이 없습니다.",))]
+    history_cards = []
     records = []
     for part, entries in islice(store.maintenance_by_part().items(), 29):
         replacement = latest_replacement(entries)
@@ -130,7 +138,9 @@ def _maintenance(store):
         if replacement and replacement["hours_at"] is not None:
             hours = _measure(replacement["hours_at"], "시간")
             rows.append(("교체 당시 사용시간", f"{hours} ({replacement['hours_source'] or '출처 없음'})"))
-        for entry in entries[:20]:
+        summary_count = len(rows)
+        visible = entries[:20]
+        for entry in visible:
             details = [entry["kind"]]
             if entry["hours_at"] is not None:
                 hours = _measure(entry["hours_at"], "시간")
@@ -140,22 +150,29 @@ def _maintenance(store):
             if entry["note"]:
                 details.append(entry["note"])
             rows.append((maintenance_datetime(entry)[:120], " · ".join(details)))
-        records.append(_card(part, rows, status="최근 기록 " + _text(entries[0]["kind"])[:110]))
-    return cards + (records or [_card("정비 이력", notes=("저장된 정비 기록이 없습니다.",))])
+        card = _card(part, rows, status="최근 기록 " + _text(entries[0]["kind"])[:110])
+        for row, entry in zip(card["rows"][summary_count:], visible):
+            row["record_id"] = entry["id"]
+        history_cards.append(card)
+        records.extend(visible)
+    return (cards + (history_cards or [_card("정비 이력", notes=("저장된 정비 기록이 없습니다.",))]),
+            {"baseline": baseline, "usage_hours": usage, "maintenance_records": records})
 
 
-def mobile_view(section, *, store, state, weather, month=None, page=1):
+def mobile_view(section, *, store, state, weather, month=None, page=1, microsd_checks=None):
     meta = {}
     if section == "dashboard":
         cards = _dashboard(state)
     elif section == "preflight":
         cards = [storage_summary(storage_status(state)), _weather(weather()), storage_history(store)]
+        if microsd_checks is not None:
+            cards.insert(1, manual_storage_summary(microsd_checks))
     elif section == "jobs":
         cards, meta = _jobs(store, state, month, page)
     elif section == "materials":
         cards = _materials(store)
     elif section == "maintenance":
-        cards = _maintenance(store)
+        cards, meta = _maintenance(store)
     else:
         raise ValueError("unknown mobile view")
     return {"version": 1, "section": section, "cards": cards, **meta}
