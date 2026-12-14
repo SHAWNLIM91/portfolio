@@ -1,6 +1,6 @@
 # printowl 상시 서버 설치와 사용법
 
-[프로젝트 소개](../README.md) · [그림 가이드 PDF](printowl-server-guide.pdf) · [iPhone 앱 설치](../ios/README.md) · [연결 문제 해결](#trouble)
+[프로젝트 소개](../README.md) · [여러 대 연결](#multiple) · [그림 가이드 PDF](printowl-server-guide.pdf) · [iPhone 앱 설치](../ios/README.md) · [연결 문제 해결](#trouble)
 
 **외출할 때도 P1S와 통신할 PC 한 대를 집에 켜 두세요.** GitHub에는 코드와 문서가 있습니다. 수집과 영상 판독은 집 PC가 실행합니다. 출력을 걸고 나갈 때 작업용 Mac을 가져가도 됩니다.
 
@@ -75,6 +75,28 @@ Invoke-RestMethod 'http://127.0.0.1:8765/api/camera' |
 ```
 
 `Running`과 서버 응답이 보이면 카메라 명령을 몇 초 뒤 한 번 더 실행합니다. `fresh`가 참이고 `received_at`과 `unique_frames`가 갱신되는지 봅니다. Serve에는 `8443 → http://127.0.0.1:8770`이 표시돼야 합니다. 서버 실행과 프린터 수신은 따로 확인하세요.
+
+<a id="multiple"></a>
+## 선택 사항 · P1S 여러 대 연결
+
+**한 대만 쓰는 경우**는 [Mac과 iPhone 연결](#clients)로 넘어가세요. 기존 서버를 사용한다면 [서버 업데이트](#update)를 먼저 마칩니다. 추가 등록은 0.2.0의 Windows 상시 서버 또는 로컬 모드의 Mac에서 할 수 있습니다. Ubuntu와 NAS의 설치 절차는 첫 프린터 한 대 기준입니다.
+
+![각 앱에서 다른 기기를 보는 예시. 합성 데이터로 Mac 원격 화면은 2호기 68%, iPhone 시뮬레이터는 1호기 17%를 표시](../assets/portfolio/multiple-printers.png)
+
+| 순서 | 어디에서 | 확인할 내용 |
+| --- | --- | --- |
+| 1 | 집 서버 → 설정 | Windows는 집 PC에서 [로컬 설정](http://127.0.0.1:8765/?view=settings)을 엽니다. Mac을 서버로 쓴다면 **로컬 대시보드 → 설정**을 엽니다. 첫 기기의 연결 상태를 확인합니다. |
+| 2 | 설정 → 프린터 추가 | 첫 프린터는 **P1S 1**로 표시됩니다. 추가 기기마다 다른 이름을 붙입니다. 추가할 장비의 사설 IP, 일련번호, LAN Access Code를 입력하고 카메라 수신 여부를 선택합니다. **프린터 추가**를 누른 뒤 새 기기의 상태 수신 시각을 확인합니다. 다음 기기도 같은 순서로 추가합니다. |
+| 3 | Mac 또는 iPhone | 원격 접속 주소는 한 개만 저장합니다. Mac의 화면 상단 또는 iPhone의 printowl 아래에서 프린터 이름을 누릅니다. 두 번째 기기부터 선택 메뉴가 표시됩니다. 목록에서 출력 상태와 경고를 확인하고 원하는 프린터를 선택하세요. |
+| 4 | 각 기기의 출력 탭 | Bambu Studio와 기기별 작업명, 진행률과 장면을 대조합니다. 정비 기록과 스풀은 지금 선택한 프린터에 저장됩니다. 작성 중인 내용은 전환 전에 저장하세요. |
+
+**알림과 이력**　카메라를 켠 기기마다 Vision을 별도로 실행합니다. 알림 수신 경로는 서버에서 공유합니다. 일반 경고가 오면 목록에서 경고가 표시된 프린터를 선택해 영상을 확인하세요. 한 기기의 정상 확인은 다른 기기의 경고를 해제하지 않습니다. 같은 서버에서 여러 장면을 분석하면 판독이 늦어질 수 있습니다. 설치 지역과 누적 사용시간도 프린터별로 설정합니다.
+
+**연결 변경**　추가 기기를 선택한 뒤 서버의 **설정 → 프린터 등록**에서 같은 일련번호의 IP나 코드를 수정하고 저장합니다. 기기를 교체할 때는 **등록 해제** 후 새 기기를 추가합니다. 기존 프린터의 기록은 보관되며 같은 일련번호를 다시 등록하면 해당 기록이 열립니다. 첫 프린터는 기본 주소를 유지하므로 추가 기기가 있는 동안 그대로 두세요.
+
+**비공개 데이터**　프린터 이름은 원격 목록에 표시됩니다. 이름에 IP나 코드를 넣지 마세요. 추가 코드 저장에는 Windows 서버의 DPAPI 또는 Mac 키체인을 사용합니다. 백업할 때 기존 DB 옆의 `.printers` 폴더도 함께 보관하세요. Windows에서는 `%ProgramData%\printowl\data\print_guardian.printers`에 있습니다. 다른 컴퓨터로 옮길 때는 LAN Access Code를 다시 입력해야 할 수 있습니다.
+
+**시험 범위**　모의 P1S 두 대로 동시 수집과 기록 분리를 확인했습니다. 실제 장비 검증은 P1S 한 대에서 진행했습니다. 실제 동시 운용 가능 대수는 확인하지 않았습니다.
 
 <a id="clients"></a>
 ## 4. Mac과 iPhone 연결
@@ -152,6 +174,7 @@ curl -fsS -H "Origin: $server" -H 'Content-Type: application/json' \
 | 외출하면 끊김 | 앱에 저장한 주소가 집 PC인지 확인합니다. PC 절전 여부, 덮개 동작, Windows 부팅 상태와 Tailscale 로그인 상태를 봅니다. |
 | 집 PC에서도 안 열림 | `PrintowlServer` 상태, `/healthz`와 `%ProgramData%\printowl\data\server.log`를 확인합니다. 서비스가 떠 있어도 프린터 주소가 바뀌면 수집이 끊깁니다. |
 | 로컬은 되고 외부는 403 또는 502 | 403이면 소유자 계정·호스트 이름을, 502이면 집 PC의 작업 상태와 Serve의 `8770` 연결을 확인합니다. [원격 접속 복구](REMOTE_ACCESS.md) |
+| 프린터 선택이 안 보임 | 집 서버의 등록 수와 버전을 확인합니다. Mac 원격 화면을 새로 열고, iPhone은 0.2.0 이상에서 같은 주소를 사용하세요. |
 | 카메라만 끊김 | 다른 printowl 수집기를 종료하고 새 프레임을 기다립니다. 인증서, 장비 이름, P1S의 LAN 연결 상태도 확인합니다. |
 | 판독 실패 | `PrintowlVision`과 `%ProgramData%\printowl\data\ollama.log`의 모델 로드 및 처리 시간을 확인합니다. 카메라 수신만으로 판독 성공을 판단하지 마세요. |
 | 알림 없음 | 원격 설정의 ntfy 구성 표시, 구독 토픽, iPhone 알림 권한과 집중 모드를 확인하고 위 테스트를 한 번 실행합니다. |
@@ -159,12 +182,12 @@ curl -fsS -H "Origin: $server" -H 'Content-Type: application/json' \
 <a id="update"></a>
 ## 기존 서버 업데이트
 
-출력하지 않을 때 작업을 중지한 상태에서 `%ProgramData%\printowl`을 비공개 위치에 백업하세요. 설정·키·DB와 관련 파일이 들어 있습니다. 설치된 서버의 동작 상태를 원래대로 돌린 다음, **업데이트할 버전의 소스**에서 다음 명령으로 갱신 ZIP을 만듭니다. 아래 예시는 0.1.18 기준입니다.
+출력하지 않을 때 작업을 중지한 상태에서 `%ProgramData%\printowl`을 비공개 위치에 백업하세요. 설정·키·DB와 관련 파일이 들어 있습니다. 설치된 서버의 동작 상태를 원래대로 돌린 다음, **업데이트할 버전의 소스**에서 다음 명령으로 갱신 ZIP을 만듭니다. 아래 예시는 0.2.0 기준입니다.
 
 ```powershell
 py -3 -m pip wheel --no-deps . --wheel-dir dist
-py -3 packaging\windows\build_upgrade.py dist\printowl-0.1.18-py3-none-any.whl dist
-Get-FileHash dist\printowl-0.1.18-windows-update.zip -Algorithm SHA256
+py -3 packaging\windows\build_upgrade.py dist\printowl-0.2.0-py3-none-any.whl dist
+Get-FileHash dist\printowl-0.2.0-windows-update.zip -Algorithm SHA256
 ```
 
 생성한 `.sha256`과 대조하고 집 PC에서 ZIP 전체를 풀어 `Update-Printowl.cmd`를 실행합니다. 기본 묶음은 ntfy 구성을 지원합니다. APNs 의존성이 필요한 서버는 [iPhone 서명 설정](../ios/README.md)과 `--include-push` 옵션 및 uv를 별도로 확인하세요. 재시작 후 집 PC의 `/healthz`, 원격 화면의 서버 버전과 기존 이력, 새 카메라 수신을 확인합니다.

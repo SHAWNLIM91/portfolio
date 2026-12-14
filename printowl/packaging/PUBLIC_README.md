@@ -1,8 +1,8 @@
 # printowl
 
-**Bambu Lab P1S 한 대의 출력을 Mac과 iPhone에서 지켜보는 개인 프로젝트**입니다. 집 PC가 상태와 카메라를 수신하고, 필라멘트가 풀려 쌓인 모습이 반복해서 보이면 확인을 요청합니다.
+**Bambu Lab P1S의 출력을 Mac과 iPhone에서 지켜보는 개인 프로젝트**입니다. 집 PC가 상태와 카메라를 수신하고, 필라멘트가 풀려 쌓인 모습이 반복해서 보이면 확인을 요청합니다.
 
-[상시 서버 설치와 사용법](../docs/ALWAYS_ON.md) · [그림 가이드 PDF](../docs/printowl-server-guide.pdf) · [iPhone 빌드](../ios/README.md) · [장비 없이 체험](#장비-없이-체험) · [English](#english)
+[상시 서버 설치와 사용법](../docs/ALWAYS_ON.md) · [여러 대 연결](../docs/ALWAYS_ON.md#multiple) · [그림 가이드 PDF](../docs/printowl-server-guide.pdf) · [iPhone 빌드](../ios/README.md) · [장비 없이 체험](#장비-없이-체험) · [English](#english)
 
 ![합성 데이터로 구성한 Mac 원격 대시보드와 iPhone 화면. 두 화면에 동일한 출력의 진행률과 온도가 표시됩니다.](../assets/portfolio/printowl-overview.png)
 
@@ -18,6 +18,14 @@
 - **출력 중**　진행률, 레이어, 남은 시간, 온도, 필라멘트 공급원과 목표 설정을 확인합니다. 장비가 제공한 항목만 표시합니다.
 - **출력 후**　월별로 작업을 찾고 부품별 교체 날짜와 당시 사용시간을 기록합니다. iPhone에서 수정한 정비 내역은 같은 서버에 연결한 Mac에서도 확인할 수 있습니다.
 
+## 여러 대를 쓸 때
+
+서버 한 대가 등록된 P1S의 상태와 카메라를 동시에 수집합니다. Mac에서 2호기의 필라멘트를 등록하는 동안 iPhone에서는 1호기의 진행률을 볼 수 있습니다. 한 대만 쓰면 기존 주소와 기록을 유지하고 기기 선택 메뉴는 숨깁니다.
+
+![합성 데이터로 촬영한 Mac 원격 화면의 2호기 68%와 iPhone 시뮬레이터의 1호기 17%](../assets/portfolio/multiple-printers.png)
+
+**같은 작업 번호가 두 프린터에서 들어오면 어떻게 될까요?** 추가 프린터마다 [연결과 SQLite 저장소](../guardian/fleet.py)를 분리하고 경고 ID에 기기 구분값을 넣었습니다. 한쪽에서 정상 확인을 눌러도 다른 쪽 경고는 남습니다. [설정과 등록 해제](../docs/ALWAYS_ON.md#multiple) · [동시 수집 시험](../tests/test_fleet.py)
+
 ## 만들면서 해결한 문제
 
 | 관찰한 현상 | 설계와 확인 방법 |
@@ -27,12 +35,13 @@
 | 한 장의 사진에서는 출력물과 늘어진 필라멘트를 혼동할 수 있습니다. | 같은 출력에서 서로 다른 연속 두 장의 수신 간격이 120초 이내이고 둘 다 충분히 선명한 이상 소견일 때만 사건을 엽니다. 작업 변경이나 판독 실패 시 누적을 초기화합니다. [감시 로직](../guardian/auto_vision.py) |
 | 휴대폰과 Mac이 같은 기록을 동시에 수정할 수 있습니다. | SQLite에 변경 버전을 저장하고 오래된 편집을 거절합니다. 두 기기에서 수정과 원복을 대조했습니다. [저장소](../guardian/store.py) · [원격 API](../guardian/remote_read.py) |
 
-## 실기에서 확인한 범위
+## 검증 범위
 
-서버와 Mac은 **0.1.18**, iPhone은 **0.1.6 빌드 9**입니다. 아래는 개발 과정에서 각 기능을 확인한 결과입니다.
+공개 소스는 **0.2.0**입니다. iPhone은 빌드 10입니다. 실기 기록은 기존 P1S 한 대에서 확인한 결과입니다.
 
 | 검증 방식 | 결과 |
 | --- | --- |
+| 여러 대 동시 수집 · 모의 | 같은 작업 ID로 17%와 68%를 동시에 전달했습니다. 카메라, 정상 확인, 정비 시간과 스풀을 분리했고 등록 해제·재등록 후 기존 이력을 확인했습니다. 실제 P1S 여러 대의 동시 부하는 측정하지 않았습니다. |
 | 실제 P1S와 집 PC | 진행률 변화, 서로 다른 카메라 프레임 수신, 정상 출력의 로컬 Vision 판독을 확인했습니다. |
 | 실제 iPhone과 Mac | Wi-Fi를 끈 iPhone에서 진행률과 카메라를 확인했습니다. iPhone에서 바꾼 정비 시간이 Mac에서 탭을 다시 열었을 때 일치했습니다. |
 | 실제 잠금 화면 | printowl을 닫고 iPhone을 잠근 상태에서 ntfy **테스트 알림**을 확인했습니다. |
@@ -67,8 +76,10 @@ python3 -B -m unittest discover -s tests
 
 ## English
 
-**printowl** monitors one Bambu Lab P1S from macOS and iPhone. An always-on Windows PC on the printer’s LAN collects status and camera frames. The clients connect through Tailscale Serve. Python and SQLite keep job and maintenance history on the server. The Mac app uses AppKit and WebKit, and the iPhone app uses SwiftUI.
+**printowl** monitors one or more Bambu Lab P1S printers from macOS and iPhone. An always-on Windows PC on the printer’s LAN collects status and camera frames. The clients connect through Tailscale Serve. Python and SQLite keep job and maintenance history on the server. The Mac app uses AppKit and WebKit, and the iPhone app uses SwiftUI.
 
 For a local demo, run the commands [above](#장비-없이-체험) inside the checkout. For hardware use, [build the Windows installer](../packaging/windows/build_install.py), follow the [home server guide](../docs/ALWAYS_ON.md) and point both clients to the same private HTTPS URL.
+
+[Multi-printer setup](../docs/ALWAYS_ON.md#multiple) is available on Windows and macOS hosts. Independent job histories, cameras and alert reviews were tested with simulated printers. Hardware checks used a single P1S.
 
 Cellular monitoring, normal-print inference, cross-device edits and a locked-screen ntfy test were verified on hardware. Repeated anomalies were simulated. The printer integration is read-only and automatic pause is disabled.

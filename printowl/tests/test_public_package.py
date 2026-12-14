@@ -18,6 +18,8 @@ class PublicPackageTests(unittest.TestCase):
         self.assertIn(b"](docs/ALWAYS_ON.md)", files["README.md"])
         self.assertIn(b"](../docs/ALWAYS_ON.md)", files["packaging/PUBLIC_README.md"])
         self.assertIn("guardian/remote_dashboard.py", files)
+        self.assertIn("guardian/fleet.py", files)
+        self.assertIn("guardian/windows_vault.py", files)
         self.assertIn("docs/printowl-server-guide.pdf", files)
         for name in files:
             self.assertFalse(name.startswith(("data/", "dist/", ".git/", "build/")))
@@ -42,7 +44,8 @@ class PublicPackageTests(unittest.TestCase):
             })
             self.assertEqual((target / "runtime/python314._pth").read_text().splitlines(),
                              ["python314.zip", ".", r"..\app"])
-            for name in ("guardian/remote_dashboard.py", "guardian/ntfy_push.py", "guardian/fixtures/ui/pictogram.svg"):
+            for name in ("guardian/remote_dashboard.py", "guardian/fleet.py", "guardian/windows_vault.py",
+                         "guardian/ntfy_push.py", "guardian/fixtures/ui/pictogram.svg"):
                 self.assertTrue((target / "app" / name).is_file())
             with self.assertRaises(FileExistsError):
                 build(runtime.getvalue(), target)

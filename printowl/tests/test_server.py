@@ -144,6 +144,56 @@ class ServerTests(unittest.TestCase):
         self.assertIn("scenario=mock-printing-normal", settings)
         self.assertIn("name='document' rows='8' required></textarea>", settings)
 
+    def test_add_switch_edit_remove_loopback(self):
+        from guardian.fleet import PrinterFleet
+        from guardian.printer_setup import PrinterSetup
+        from guardian.server import App
+
+        def make_setup(store, **kwargs):
+            def link(config, secret):
+                reader = LiveLink(config, secret, store)
+                reader.start = Mock()
+                return reader
+            return PrinterSetup(store, link_factory=link, **kwargs)
+
+        with TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "dashboard.sqlite3")
+            link = LiveLink(LanConfig(host="192.168.2.3", serial="P1SFIRST"), Secret("fixture"), store)
+            primary = App(store, link=link)
+            fleet = PrinterFleet(primary, vault=Mock(supported=True), setup_factory=make_setup)
+            try:
+                with patch.object(self.server.RequestHandlerClass, "app", primary):
+                    settings = self.get("/?view=settings")[1]
+                    self.assertIn("action='/printer/add'", settings)
+                    self.assertNotIn("프린터 선택", settings)
+                    form = {"host": "192.168.2.5", "serial": "P1SSECOND", "access_code": "demo-code", "name": "작업실"}
+                    self.assertEqual(self.post("/printer/add", form)[0], 403)
+                    status, location, body = self.post("/printer/add", form, origin=self.base)
+                    self.assertEqual(status, 303)
+                    self.assertNotIn(form["access_code"], location + body)
+                    base = location.split("/?")[0]
+                    self.assertTrue(base.startswith("/p/p1s-"))
+                    settings = self.get(location)[1]
+                    self.assertIn("프린터 선택", settings)
+                    self.assertIn("작업실", settings)
+                    self.assertNotIn(form["access_code"], settings)
+                    for part in ("action='" + base + "/printer/remove", "href='" + base + "/?",
+                                 "data-refresh='" + base + "/ui/printer-diagnostics"):
+                        self.assertIn(part, settings)
+                    page = self.get(base + "/?view=print")[1]
+                    self.assertIn("fetch('" + base + "/api/camera'", page)
+                    self.assertIn(base + "/camera/frame.jpg?frame=", page)
+                    self.assertEqual(self.post(base + "/printer/remove", {}, origin="https://other.example")[0], 403)
+                    self.assertEqual(len(fleet.members()), 2)
+                    self.assertEqual(self.post(base + "/printer/remove", {}, origin=self.base)[0], 303)
+                    self.assertEqual(len(fleet.members()), 1)
+                    with self.assertRaises(HTTPError) as error:
+                        self.get(base + "/api/camera")
+                    self.assertEqual(error.exception.code, 404)
+            finally:
+                fleet.close()
+                store.close()
+
     def test_printer_registration_requires_origin_and_never_echoes_code(self):
         setup = Mock(supported=True)
         setup.active.return_value = (None, None)

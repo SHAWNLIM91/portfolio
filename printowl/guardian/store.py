@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS link_documents (
     device_id TEXT PRIMARY KEY,
     document TEXT NOT NULL, saved_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS printer_label (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    name TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS printer_profile (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     host TEXT NOT NULL,
@@ -598,6 +602,14 @@ class Store:
     def latest_link_document(self, device_id):
         row = self._one("SELECT * FROM link_documents WHERE device_id = ?", (device_id,))
         return json.loads(row["document"]) if row else None
+
+    def printer_label(self):
+        row = self._one("SELECT name FROM printer_label WHERE id = 1")
+        return row["name"] if row else None
+
+    def save_printer_label(self, name):
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO printer_label (id, name) VALUES (1, ?)", (name,))
 
     def printer_profile(self):
         profile = self._one("SELECT host, serial, camera_enabled, keychain_account FROM printer_profile WHERE id = 1")

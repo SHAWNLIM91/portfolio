@@ -10,6 +10,7 @@ import re
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from guardian.fleet import split_path
 from guardian import __version__
 from guardian.job_months import valid_month
 from guardian.mobile_live import FRAME_ID, MEASUREMENTS
@@ -346,7 +347,7 @@ def _project_maintenance_record(value):
 
 def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, views=None, register_spool=None,
                        mark_vision_normal=None, native_push=None, ntfy_push=None, save_hours=None,
-                       register_maintenance=None, update_maintenance=None):
+                       register_maintenance=None, update_maintenance=None, fleet=None):
     """Bind to localhost. Serve authenticates the viewer and replaces identity headers."""
     if (not isinstance(owner, str) or not 1 <= len(owner) <= 254
             or not owner.isascii() or not owner.isprintable() or " " in owner or "," in owner):
@@ -362,6 +363,8 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
     capabilities = _REMOTE_CAPABILITIES + (("maintenance_hours",) if save_hours is not None else ())
     if register_maintenance is not None and update_maintenance is not None:
         capabilities += ("maintenance_edit",)
+    if fleet:
+        capabilities += ("multi_printer",)
     if native_push is not None:
         write_paths |= _APNS_WRITES
     if ntfy_push is not None:
@@ -407,9 +410,19 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 return
             self._reply(200, body, "application/json; charset=utf-8")
 
+        def _route(self):
+            key, path = split_path(self.requestline.split()[1])
+            self.target = None
+            if key != "main":
+                self.target = fleet.get(key) if fleet else None
+                if self.target is None:
+                    self._reply(404)
+                    return None
+            return path
+
         def _get_frame(self, frame_id):
             try:
-                jpeg = frame(frame_id)
+                jpeg = (self.target.remote_frame if self.target else frame)(frame_id)
             except Exception:
                 self._reply(503)
                 return
@@ -424,13 +437,19 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             if not self._allowed():
                 self._reply(403)
                 return
-            if self.path == "/":
+            raw_path = self._route()
+            if raw_path is None:
+                return
+            if raw_path == "/api/v1/printers" and fleet:
+                self._send_json(fleet.directory)
+                return
+            if raw_path == "/":
                 self._reply(200, _PAGE, "text/html; charset=utf-8")
                 return
-            if self.path == "/api/v1/print":
-                self._send_json(lambda: _project_snapshot(snapshot()))
+            if raw_path == "/api/v1/print":
+                self._send_json(lambda: _project_snapshot(self.target.remote_snapshot() if self.target else snapshot()))
                 return
-            raw_path = self.requestline.split()[1]
+            reader = self.target.remote_view if self.target else views
             if raw_path == "/api/v1/version":
                 self._send_json(lambda: {"version": __version__, "capabilities": capabilities})
                 return
@@ -443,7 +462,7 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             if raw_path == _NTFY_SETUP_PATH and ntfy_push is not None:
                 self._reply(200, ntfy_push.topic.encode("ascii"))
                 return
-            match = _FRAME_QUERY.fullmatch(self.path)
+            match = _FRAME_QUERY.fullmatch(raw_path)
             if match:
                 self._get_frame(match.group(1))
                 return
@@ -451,12 +470,12 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             job_query = _JOB_QUERY.fullmatch(raw_path)
             if views is not None and job_query:
                 month, month_page, page = job_query.groups()
-                self._send_json(lambda: _project_view(views("jobs", month=month, page=int(month_page or page or 1)), "jobs"))
+                self._send_json(lambda: _project_view(reader("jobs", month=month, page=int(month_page or page or 1)), "jobs"))
                 return
             match = _VIEW_PATH.fullmatch(raw_path)
             if views is not None and match:
                 section = match.group(1)
-                self._send_json(lambda: _project_view(views(section), section))
+                self._send_json(lambda: _project_view(reader(section), section))
                 return
             self._reply(404)
 
@@ -494,7 +513,9 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             if not self._allowed():
                 self._reply(403)
                 return
-            path = self.requestline.split()[1]
+            path = self._route()
+            if path is None:
+                return
             if path not in write_paths:
                 self._reply(405)
                 return
@@ -586,7 +607,8 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 self._reply(400)
                 return
             try:
-                spool_id = register_spool(request_id, values)
+                register = self.target.store.register_remote_spool if self.target else register_spool
+                spool_id = register(request_id, values)
                 if type(spool_id) is not int or spool_id <= 0:
                     raise ValueError("invalid registration result")
             except SpoolRequestConflict:
@@ -604,7 +626,8 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 self._reply(400)
                 return
             try:
-                baseline = _project_hour_baseline(save_hours(hours, as_of, source, expected_id=expected_id))
+                save = self.target.store.save_hour_baseline if self.target else save_hours
+                baseline = _project_hour_baseline(save(hours, as_of, source, expected_id=expected_id))
                 if baseline is None:
                     raise ValueError("invalid baseline result")
             except HourBaselineConflict:
@@ -622,7 +645,8 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 self._reply(400)
                 return
             try:
-                maintenance_id = register_maintenance(request_id, values)
+                register = self.target.store.register_remote_maintenance if self.target else register_maintenance
+                maintenance_id = register(request_id, values)
                 if type(maintenance_id) is not int or maintenance_id <= 0:
                     raise ValueError("invalid maintenance result")
             except RegistrationRequestConflict:
@@ -640,7 +664,8 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 self._reply(400)
                 return
             try:
-                saved = update_maintenance(maintenance_id, revision, values)
+                update = self.target.store.update_maintenance if self.target else update_maintenance
+                saved = update(maintenance_id, revision, values)
             except MaintenanceConflict:
                 self._reply(409)
                 return
@@ -662,7 +687,8 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 self._reply(400)
                 return
             try:
-                accepted = mark_vision_normal(incident_id)
+                review = self.target.mark_vision_normal if self.target else mark_vision_normal
+                accepted = review(incident_id)
             except Exception:
                 self._reply(503)
                 return

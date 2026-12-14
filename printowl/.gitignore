@@ -9,6 +9,8 @@ data/
 *.sqlite3
 *.sqlite3-shm
 *.sqlite3-wal
+*.printers/
+*.dpapi
 .env
 .env.*
 !.env.example

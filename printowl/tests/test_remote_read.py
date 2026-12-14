@@ -87,6 +87,53 @@ class RemoteReadTests(unittest.TestCase):
                                register_spool=register_spool, mark_vision_normal=mark_vision_normal)
         (_, self.handler), _ = server.call_args
 
+    def test_printer_scoped_reads_and_writes_never_fall_back_to_primary(self):
+        key = "p1s-" + "7" * 16
+        base = "/p/" + key
+        main = Store()
+        extra = Store()
+        self.addCleanup(main.close)
+        self.addCleanup(extra.close)
+        target = App(extra)
+        target.remote_snapshot = Mock(return_value=self.envelope)
+        target.remote_frame = Mock(return_value=JPEG)
+        target.mark_vision_normal = Mock(return_value=True)
+        fleet = Mock()
+        fleet.get.side_effect = {key: target}.get
+        fleet.directory.return_value = {"printers": [{"id": "main"}, {"id": key}]}
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame,
+                               views=App(main).remote_view, register_spool=main.register_remote_spool,
+                               save_hours=main.save_hour_baseline, mark_vision_normal=Mock(), fleet=fleet)
+        (_, self.handler), _ = server.call_args
+        self.assertEqual(self.request("/api/v1/printers", owner=None)[0], 403)
+        self.assertEqual(self.request(base + "/api/v1/print", owner="other")[0], 403)
+        fleet.get.assert_not_called()
+        self.assertEqual(json.loads(self.request("/api/v1/printers")[2]), fleet.directory.return_value)
+        self.assertEqual(self.request(base + "/api/v1/print")[0], 200)
+        self.assertEqual(self.request(base + "/api/v1/frame.jpg?frame=" + FRAME)[2], JPEG)
+        target.remote_frame.assert_called_once_with(FRAME)
+        self.snapshot.assert_not_called()
+        self.frame.assert_not_called()
+        self.assertEqual(self.request(base + "/api/v1/views/jobs?month=2026-12")[0], 200)
+        self.assertEqual(self.write(base + VISION_PATH, {"incident_id": VISION_ID})[0], 200)
+        target.mark_vision_normal.assert_called_once_with(VISION_ID)
+        request = {"request_id": REQUEST_ID, "fields": {"product": "PLA"}}
+        self.assertEqual(self.write(base + SPOOL_PATH, request, origin=None)[0], 403)
+        self.assertEqual(self.write(base + SPOOL_PATH, request)[0], 200)
+        hours = {"hours": 81, "as_of": "2026-12-01", "source": "fixture", "expected_id": None}
+        self.assertEqual(self.write(base + HOURS_PATH, hours)[0], 200)
+        self.assertEqual(extra.hour_baseline()["hours"], 81)
+        self.assertIsNone(main.hour_baseline())
+        self.assertEqual(len(extra.list_spools()), 1)
+        self.assertEqual(main.list_spools(), [])
+        self.assertEqual(self.write(SPOOL_PATH, request)[0], 200)
+        for invalid in ("/p/main", "/p/..", "/p/%2e%2e", "/p/p1s-" + "f" * 16, base + "/"):
+            self.assertEqual(self.write(invalid + HOURS_PATH, hours)[0], 404)
+            self.assertEqual(self.request(invalid + "/api/v1/print")[0], 404)
+        self.assertIsNone(main.hour_baseline())
+        self.assertEqual(self.write(base + "/printer/add", {})[0], 405)
+
     def test_server_release_discovery_is_authenticated_and_separate_from_apns_setup(self):
         path = "/api/v1/version"
         self.assertEqual(self.request(path, owner="guest@example.com")[0], 403)

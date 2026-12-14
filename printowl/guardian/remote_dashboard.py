@@ -38,8 +38,9 @@ nav a { display: flex; gap: .65rem; align-items: center; padding: .65rem .7rem; 
 nav a:hover { background: #333236; color: #fff; }
 nav a[aria-current] { background: #382b43; color: var(--accent); }
 nav a span { width: 1.4rem; text-align: center; }
-main { width: min(100%, 79rem); margin-inline: auto; padding: clamp(1rem, 3vw, 2.5rem); }
-header { display: flex; justify-content: space-between; align-items: center; gap: .75rem; margin-bottom: 1.2rem; }
+main { min-width: 0; width: min(100%, 79rem); margin-inline: auto; padding: clamp(1rem, 3vw, 2.5rem); }
+#printer-picker { width: auto; max-width: min(100%, 24rem); border-color: #8563ab; color: #e4cbff; }
+header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .75rem; margin-bottom: 1.2rem; }
 h1, h2, p { margin: 0; }
 h1 { font-size: clamp(1.6rem, 3vw, 2rem); letter-spacing: -.05em; }
 h2 { font-size: 1.04rem; overflow-wrap: anywhere; }
@@ -90,8 +91,8 @@ progress { width: 100%; height: .65rem; display: block; margin: .2rem 0 .65rem; 
 #normal-review { margin-top: .65rem; }
 @media (max-width: 850px) { .print-grid { grid-template-columns: 1fr; } }
 @media (max-width: 650px) {
-  .layout { grid-template-columns: 1fr; }
-  .rail { padding: .65rem 1rem; border-right: 0; border-bottom: 1px solid #3d3c42; }
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .rail { min-width: 0; padding: .65rem 1rem; border-right: 0; border-bottom: 1px solid #3d3c42; }
   .brand { margin: 0 0 .5rem; }
   nav { display: flex; overflow: auto; padding: .2rem; }
   nav a { gap: .3rem; padding: .35rem .5rem; font-size: .88rem; }
@@ -122,10 +123,50 @@ let recordDraft = null;
 let alertID = null;
 let reviewID = null;
 
+const printerBase = location.pathname.slice(0, -1);
+const currentPrinter = printerBase.split('/')[2] || 'main';
+const printerPicker = byID('printer-picker');
+const validPrinter = /^(main|p1s-[a-f0-9]{16})$/;
+const printerStates = {PRINTING:'출력 중', IDLE:'대기', PAUSED:'일시정지', COMPLETED:'완료', FAILED:'실패', CANCELED:'취소'};
+let roster = '';
+async function refreshPrinters() {
+  try {
+    const response = await fetch('/api/v1/printers', {cache: 'no-store', signal: AbortSignal.timeout(6000)});
+    if (!response.ok) return;
+    const {printers} = await response.json();
+    if (!Array.isArray(printers) || printers[0]?.id !== 'main' || !printers.every(p => validPrinter.test(p.id))) return;
+    const next = JSON.stringify(printers);
+    if (roster === next) return;
+    const options = printers.map(p => {
+      const state = printerStates[p.state] || '수신 대기';
+      const pct = p.progress_pct == null ? '' : ' ' + p.progress_pct + '%';
+      return new Option((p.alert ? '경고 · ' : '') + p.name + ' · ' + state + pct, p.id);
+    });
+    if (!printers.some(p => p.id === currentPrinter)) {
+      const gone = new Option('등록 해제됨 · 프린터 선택', currentPrinter);
+      gone.disabled = true;
+      options.unshift(gone);
+      releaseFrame();
+    }
+    printerPicker.replaceChildren(...options);
+    printerPicker.value = currentPrinter;
+    printerPicker.hidden = options.length < 2;
+    roster = next;
+  } catch {
+    // Keep the current printer selected through temporary network interruptions.
+  } finally {
+    setTimeout(refreshPrinters, 10000);
+  }
+}
+printerPicker.addEventListener('change', () => {
+  const id = printerPicker.value;
+  if (validPrinter.test(id)) location.replace((id === 'main' ? '/' : '/p/' + id + '/') + location.hash);
+});
+
 async function json(path, data) {
   const options = {cache: 'no-store', signal: AbortSignal.timeout(data ? 12000 : 6000)};
   if (data) Object.assign(options, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
-  const response = await fetch(path, options);
+  const response = await fetch(printerBase + path, options);
   if (!response.ok) throw Object.assign(new Error('request failed'), {status: response.status});
   return response.json();
 }
@@ -265,7 +306,7 @@ async function renderCamera(camera) {
   }
   if (camera.frame_id !== frameId) {
     showPendingFrame();
-    const response = await fetch(`/api/v1/frame.jpg?frame=${encodeURIComponent(camera.frame_id)}`,
+    const response = await fetch(printerBase + `/api/v1/frame.jpg?frame=${encodeURIComponent(camera.frame_id)}`,
       { cache: 'no-store', signal: AbortSignal.timeout(4000) });
     if (response.status === 401 || response.status === 403) {
       releaseFrame();
@@ -583,6 +624,7 @@ byID('normal-confirm').addEventListener('click', async event => {
 byID('previous-page').addEventListener('click', () => { selectedPage -= 1; loadSection(); });
 byID('next-page').addEventListener('click', () => { selectedPage += 1; loadSection(); });
 window.addEventListener('hashchange', navigate);
+refreshPrinters();
 navigate();
 poll();
 """
@@ -600,7 +642,7 @@ _PAGE = f"""<!doctype html>
   <nav aria-label="주 메뉴">{_NAV}</nav>
 </aside>
 <main>
-  <header><h1 id="section-title">출력</h1><p id="connection" class="status card-state" role="status">연결 확인 중</p></header>
+  <header><h1 id="section-title">출력</h1><select id="printer-picker" aria-label="프린터 선택" hidden></select><p id="connection" class="status card-state" role="status">연결 확인 중</p></header>
   <div id="print-panel" class="print-grid">
     <section id="camera"><h2>P1S 카메라</h2><img id="frame" alt="P1S 카메라의 최신 프레임" hidden><p id="camera-status" class="status">카메라 확인 중</p></section>
     <div class="stack">

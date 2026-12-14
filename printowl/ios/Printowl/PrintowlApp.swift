@@ -8,7 +8,7 @@ struct PrintowlApp: App {
 
     var body: some Scene {
         WindowGroup {
-            MonitorScreen()
+            PrinterRoot()
                 .environmentObject(notificationDelegate.nativeAlerts)
                 .preferredColorScheme(.dark)
         }
@@ -167,10 +167,55 @@ final class NativeAlerts: ObservableObject {
     }
 }
 
+private struct PrinterRoot: View {
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("ServerAddress") private var address = ""
+    @StateObject private var directory = PrinterMonitor()
+    @State private var choices: [PrinterChoice] = []
+    @State private var selection = "main"
+    @State private var loadedAddress = ""
+
+    var body: some View {
+        let sameServer = loadedAddress == address
+        let active = sameServer ? selection : "main"
+        MonitorScreen(printerID: active, choices: sameServer ? choices : [], selection: $selection)
+            .id(address + "|" + active)
+            .task(id: address + (phase == .active ? "|active" : "|idle")) {
+                if loadedAddress != address {
+                    choices = []
+                    selection = "main"
+                    loadedAddress = address
+                }
+                guard phase == .active, let endpoint = MonitorEndpoint(address) else { return }
+                while !Task.isCancelled {
+                    do {
+                        let result = try await directory.directory(endpoint)
+                        guard !Task.isCancelled else { return }
+                        choices = result
+                    } catch MonitorError.httpStatus(404) {
+                        return  // Legacy single-printer server.
+                    } catch { /* Preserve the current selection while reconnecting. */ }
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                }
+            }
+    }
+}
+
 private struct MonitorScreen: View {
+    let printerID: String
+    let choices: [PrinterChoice]
+    @Binding var selection: String
+    @StateObject private var monitor: PrinterMonitor
+
+    init(printerID: String, choices: [PrinterChoice], selection: Binding<String>) {
+        self.printerID = printerID
+        self.choices = choices
+        self._selection = selection
+        self._monitor = StateObject(wrappedValue: PrinterMonitor(printerID: printerID))
+    }
+
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var nativeAlerts: NativeAlerts
-    @StateObject private var monitor = PrinterMonitor()
     @AppStorage("ServerAddress") private var address = ""
     @AppStorage("ForegroundNotifications") private var notifications = false
     @AppStorage("LastNotifiedIncident") private var lastNotifiedIncident = ""
@@ -328,9 +373,27 @@ private struct MonitorScreen: View {
                 Text("printowl")
                     .font(.title2.weight(.bold))
                     .accessibilityAddTraits(.isHeader)
-                Text("Bambu Lab P1S")
-                    .font(.subheadline)
-                    .foregroundStyle(Self.secondaryText)
+                if choices.count > 1 || printerID != "main" {
+                    Menu {
+                        ForEach(choices) { printer in
+                            Button { selection = printer.id } label: {
+                                Label(printer.title, systemImage: printer.id == printerID ? "checkmark" : "printer")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(choices.first { $0.id == printerID }?.name ?? "등록 해제됨").lineLimit(1)
+                            Image(systemName: "chevron.down")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.82, green: 0.69, blue: 1))
+                    }
+                    .accessibilityLabel("프린터 선택")
+                } else {
+                    Text("Bambu Lab P1S")
+                        .font(.subheadline)
+                        .foregroundStyle(Self.secondaryText)
+                }
             }
             Spacer(minLength: 10)
             Menu {

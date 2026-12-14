@@ -9,6 +9,8 @@ from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
+import sys
 from pathlib import Path
 import sqlite3
 from threading import Event, Lock, Thread
@@ -25,6 +27,7 @@ from guardian.dashboard_print import PRINT_CSS, print_camera, render_print_statu
 from guardian.dashboard_sdcard import render_manual_storage_card, render_storage_card
 from guardian.dashboard_setup import PRINTER_SETUP_CSS, printer_diagnostics, printer_settings
 from guardian.dashboard_style import CSS
+from guardian.fleet import PrinterFleet, prefix, split_path
 from guardian.live_input import normalize_live_document
 from guardian.live_link import not_configured_snapshot
 from guardian.local_vision import analyze_frame
@@ -74,7 +77,7 @@ SOURCE = {"mock": "모의", "replay": "재생", "live": "Live(정규화 입력)"
 # POST paths that must carry a same-origin ``Origin`` header (not just "absent or equal").
 SAME_ORIGIN_REQUIRED = {
     "/studio/open", "/camera/vision", "/weather/location", "/weather/clear", "/weather/record",
-    "/printer/register", "/printer/retry", "/printer/remove", "/microsd/checks",
+    "/printer/add", "/printer/register", "/printer/retry", "/printer/remove", "/microsd/checks",
 }
 TRANSPORT = {"accepted": "통신 수락", "failed": "전송 실패", "unknown": "전송 결과 미확인", None: "미전송"}
 VERIFICATION = {"paused_observed": "일시정지 관측 · 검증 완료", "unknown": "결과 미확인", "failed": "실패", None: "—"}
@@ -111,6 +114,35 @@ LAN_POLL_SCRIPT = """<script>
       .catch(function () { setText('poll', '대시보드 서버 응답 없음 · 표시값은 마지막 갱신 기준'); });
   }
   setInterval(tick, 3000);
+})();
+</script>"""
+
+PRINTER_POLL_SCRIPT = """<script>
+(function () {
+  const picker = document.getElementById('printer-picker');
+  if (!picker) return;
+  const states = {PRINTING:'출력 중', IDLE:'대기', PAUSED:'일시정지', COMPLETED:'완료', FAILED:'실패', CANCELED:'취소'};
+  async function refresh() {
+    try {
+      if (document.hidden) return;
+      const response = await fetch('/api/printers', {cache:'no-store', signal:AbortSignal.timeout(6000)});
+      if (!response.ok) throw new Error();
+      const {printers} = await response.json();
+      for (const option of picker.options) {
+        const p = printers.find(item => item.id === option.dataset.key);
+        option.disabled = !p;
+        if (!p) { option.textContent = '등록 해제됨'; continue; }
+        const state = states[p.state] || '수신 대기';
+        const pct = p.progress_pct == null ? '' : ' ' + p.progress_pct + '%';
+        option.textContent = (p.alert ? '경고 · ' : '') + p.name + ' · ' + state + pct;
+      }
+    } catch {
+      for (const option of picker.options) option.textContent = option.dataset.name + ' · 갱신 지연';
+    } finally {
+      setTimeout(refresh, 10000);
+    }
+  }
+  refresh();
 })();
 </script>"""
 
@@ -260,6 +292,9 @@ class App:
     def __init__(self, store, *, max_age=30, rules=None, link=None, studio=None, camera=None, weather=None,
                  printer_setup=None):
         self.store = store
+        self.fleet = None
+        self.printer_id = "main"
+        self.printer_name = "P1S 1"
         self.max_age = max_age
         self.rules = rules or {"pause_after": 30, "hot_nozzle": 80}
         self._static_connections = link, camera
@@ -307,6 +342,8 @@ class App:
             incident, normal = self._latest_vision_review(self.store.list_events(job_key=job_key))
             if incident and not normal:
                 return incident["detail"]
+            if self.printer_id != "main":
+                alert["id"] = alert_id(f"{self.printer_id}:{job_key}")
             if normal:
                 reviewed_at = timestamp(normal["observed_at"] or normal["created_at"])
                 if timestamp(alert["received_at"]) <= reviewed_at:
@@ -486,6 +523,17 @@ class App:
         page_css = CSS + OBSERVATION_CSS + {"print": PRINT_CSS, "settings": PRINTER_SETUP_CSS}.get(view, "")
         identity = ("<div class='topbar-context print-identity'>" + BRAND_IMAGE + "<strong>printowl</strong><span>Bambu Lab P1S</span></div>"
                     if view == "print" else "<div class='topbar-context'>Bambu Lab P1S</div>")
+        members = self.fleet.members() if self.fleet else ()
+        if len(members) > 1:
+            options = []
+            for printer in members:
+                selected = " selected" if self is printer else ""
+                url = prefix(printer.printer_id) + view_url("lan", False, view)
+                name = e(printer.printer_name)
+                options.append(f"<option value='{e(url)}' data-key='{printer.printer_id}' "
+                               f"data-name='{name}'{selected}>{name}</option>")
+            identity = ("<select id='printer-picker' aria-label='프린터 선택' style='max-width:min(100%,22rem)' "
+                        "onchange='location.assign(this.value)'>" + "".join(options) + "</select>")
         parts = [
             "<!DOCTYPE html><html lang='ko'><head><meta charset='utf-8'>"
             "<title>%s · %s</title><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -521,6 +569,8 @@ class App:
         else:
             parts.append(self._settings(scenario, auto_pause))
         parts.append("</main></div></div>")
+        if len(members) > 1:
+            parts.append(PRINTER_POLL_SCRIPT)
         if view == "settings" or view in {"dashboard", "print", "preflight"} and self._poll_status(scenario):
             parts.append(OVERVIEW_POLL_SCRIPT)
         if view == "dashboard" and scenario == "lan" and self.link:
@@ -651,7 +701,11 @@ class App:
         weather = weather_settings(self.store.weather_location(), context)
         setup = self.printer_setup
         printer = printer_settings(setup.saved() if setup else None, bool(setup and setup.supported), context,
-                                   cli_override=not setup and bool(self.link))
+                                   cli_override=not setup and bool(self.link), windows=sys.platform == "win32")
+        if self.fleet and self.fleet.can_add():
+            printer += printer_settings(None, True, context, adding=True, windows=sys.platform == "win32")
+        if self.fleet and self.fleet.restore_error:
+            printer += "<p role='alert'>일부 프린터를 복구하지 못했습니다. 등록 정보와 중복 주소를 확인하세요.</p>"
         diagnostics = ("<section class='printer-diagnostics' id='printer-diagnostics'><h2>연결 진단</h2>"
                        "<div class='printer-diagnostic-grid' id='dashboard-live' data-refresh='/ui/printer-diagnostics'>"
                        + self.printer_diagnostics() + "</div>"
@@ -1130,6 +1184,18 @@ class App:
 
 class Handler(BaseHTTPRequestHandler):
     app = None  # set by make_server
+    scope = ""
+
+    def _route(self):
+        key, path = split_path(self.requestline.split()[1])
+        primary = type(self).app
+        self.app = primary if key == "main" else primary.fleet.get(key) if primary.fleet else None
+        if self.app is None or not path or not path.startswith("/") or path.startswith("//"):
+            self._send(HTTPStatus.NOT_FOUND, "<p>등록되지 않은 프린터입니다. <a href='/'>첫 프린터 열기</a></p>")
+            return None
+        self.scope = prefix(key)
+        return urlsplit(path)
+
     server_version = "PrintGuardianMVP/0.1"
 
     def log_message(self, fmt, *args):  # quiet by default; no request bodies are logged
@@ -1145,6 +1211,11 @@ class Handler(BaseHTTPRequestHandler):
         return host if host in accepted else None
 
     def _send(self, status, body, content_type="text/html; charset=utf-8", headers=None):
+        if self.scope and content_type.startswith("text/html"):
+            # Scope links, form targets and live camera requests. Picker option values
+            # deliberately remain absolute so users can return to the primary.
+            body = re.sub(r"""((?:href|action|src|data-refresh)=['"]|fetch\(['"]|\.src = ['"])/(?!/)""",
+                          r"\1" + self.scope + "/", body)
         data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -1160,7 +1231,9 @@ class Handler(BaseHTTPRequestHandler):
         if self._local_host() is None:
             self._send(HTTPStatus.FORBIDDEN, "<p>로컬 대시보드 주소로 접근하세요.</p>")
             return
-        url = urlsplit(self.path)
+        url = self._route()
+        if url is None:
+            return
         query = {k: v[-1] for k, v in parse_qs(url.query).items()}
         scenario = query.get("scenario", DEFAULT_SCENARIO)
         auto = query.get("auto_pause", "off") == "on"
@@ -1182,6 +1255,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.OK, self.app.printer_diagnostics())
             elif url.path == "/ui/storage":
                 self._send(HTTPStatus.OK, self.app._preflight(self.app._lan_state(read_only=True)))
+            elif url.path == "/api/printers" and self.app.fleet:
+                self._send(HTTPStatus.OK, json.dumps(self.app.fleet.directory()), "application/json; charset=utf-8")
             elif url.path == "/api/live-link":
                 snapshot = self.app.link_snapshot()
                 # Current connection state and last report receipt are separate top-level facts.
@@ -1222,7 +1297,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         host = self._local_host()
         origin = self.headers.get("Origin")
-        if not request_allowed(host, origin, urlsplit(self.path).path):
+        url = self._route()
+        if url is None:
+            return
+        if not request_allowed(host, origin, url.path):
             self._send(HTTPStatus.FORBIDDEN, "<p>다른 주소에서 보낸 저장 요청은 처리할 수 없습니다.</p>")
             return
         try:
@@ -1238,7 +1316,19 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         form = {k: v[-1] for k, v in parse_qs(raw, keep_blank_values=True).items()}
         try:
-            location = self.app.handle_post(urlsplit(self.path).path, form)
+            if self.app.fleet and url.path in {"/printer/add", "/printer/register", "/printer/retry", "/printer/remove"}:
+                level = "ok"
+                try:
+                    key, message = self.app.fleet.manage(self.app, url.path, form)
+                except (PrinterSetupError, sqlite3.Error, OSError) as exc:
+                    key = self.app.printer_id if self.app.fleet.get(self.app.printer_id) else "main"
+                    message = str(exc) if isinstance(exc, PrinterSetupError) else "프린터 정보를 저장할 수 없습니다."
+                    level = "warn"
+                location = prefix(key) + view_url("lan", False, "settings", msg=message, msg_level=level)
+            else:
+                location = self.app.handle_post(url.path, form)
+                if location:
+                    location = self.scope + location
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             self._send(HTTPStatus.BAD_REQUEST, "<p>입력을 처리할 수 없습니다: %s</p><p><a href='/'>대시보드</a></p>"
                        % e(exc.__class__.__name__))
@@ -1267,7 +1357,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
 
     store = Store(db_path)
     link = camera = server = setup = remote = remote_thread = app = push_thread = None
-    native_push = ntfy_push = None
+    fleet = native_push = ntfy_push = None
     push_stopping = Event()
     try:
         link = LiveLink(lan_config, secret, store) if lan_config is not None else None
@@ -1276,6 +1366,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
         setup = PrinterSetup(store) if lan_config is None else None
         server = make_server(store, host, port, link=link, camera=camera, printer_setup=setup)
         app = server.RequestHandlerClass.app
+        fleet = PrinterFleet(app)
         if remote_config:
             from guardian.remote_read import make_remote_server
             from guardian.push_monitor import watch_push
@@ -1307,7 +1398,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
                                             update_maintenance=app.store.update_maintenance,
                                             mark_vision_normal=app.mark_vision_normal,
                                             native_push=native_push, ntfy_push=ntfy_push,
-                                            **remote_config)
+                                            fleet=fleet, **remote_config)
             except (OSError, ValueError) as error:
                 if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
                     message = "원격 연결 포트가 이미 사용 중입니다. Mac 대시보드는 열 수 있습니다."
@@ -1326,7 +1417,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
                 if push_service is not None:
                     app.push_sends = push_service.sent_slots
                     push_thread = Thread(target=watch_push, args=(push_service, app.remote_snapshot, push_stopping),
-                                         daemon=True, name="printowl-push")
+                                         kwargs={"fleet": fleet}, daemon=True, name="printowl-push")
                     push_thread.start()
         if setup:
             setup.start_saved()
@@ -1342,6 +1433,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
         if camera:
             camera.start()
         app.auto_vision.start()
+        fleet.restore()
         if on_ready:
             on_ready(server.server_address[1])
         if open_browser:
@@ -1359,6 +1451,8 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
             remote_thread.join()
         if remote:
             remote.server_close()
+        if fleet:
+            fleet.close()
         if native_push:
             native_push.close()
         if app:

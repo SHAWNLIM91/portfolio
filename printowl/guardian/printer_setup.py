@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+import sys
 import threading
 
 from guardian.mac_keychain import ACCOUNT_PATTERN, KeychainError, MacKeychain
@@ -32,6 +33,9 @@ from guardian.p1s_lan import LanConfig, Secret
 
 
 MESSAGES = {
+    "duplicate": "이미 등록된 일련번호 또는 IP입니다. 기존 프린터의 연결 정보를 확인하세요.",
+    "identity": "다른 프린터는 별도로 추가하세요. 우선 첫 프린터의 등록을 유지해 주세요.",
+    "invalid_label": "프린터 이름은 서로 다른 1~28자로 지정하세요. IP, 일련번호와 코드는 입력하지 마세요.",
     "unsupported": "이 환경에서는 Mac 키체인을 사용할 수 없어 프린터 Access Code를 저장하거나 읽을 수 없습니다.",
     "invalid_host": "프린터 IP는 사설 LAN 주소여야 합니다.",
     "invalid_serial": "프린터 일련번호는 영문자와 숫자 6–32자여야 합니다.",
@@ -57,6 +61,17 @@ MESSAGES = {
     "old_secret_left": "새 Access Code로 저장했지만 이전 키체인 항목을 지우지 못했습니다. "
                        "키체인 접근 앱에서 이전 printowl 항목을 삭제할 수 있습니다.",
 }
+if sys.platform == "win32":
+    MESSAGES.update({
+        "unsupported": "이 서버에서는 보안 저장소를 사용할 수 없습니다. 설치한 Windows 서버에서 추가하세요.",
+        "keychain_missing": "저장된 코드를 찾지 못했습니다. 이 프린터의 Access Code를 다시 입력하세요.",
+        "keychain_failed": "Windows 보안 저장소를 열지 못했습니다. 서버 실행 계정과 데이터 폴더를 확인하세요.",
+        "keychain_invalid": "저장된 코드가 올바르지 않습니다. Access Code를 다시 입력하세요.",
+        "store_failed_secret_left": "등록에 실패하고 암호화된 항목이 남았습니다. 서버의 데이터 폴더를 확인하세요.",
+        "secret_left": "등록을 해제했지만 암호화된 항목이 남았습니다. 서버의 데이터 폴더를 확인하세요.",
+        "old_secret_left": "새 코드를 저장했지만 이전 암호화 항목을 지우지 못했습니다.",
+    })
+
 KEYCHAIN_MESSAGES = {"unsupported": "unsupported", "denied": "keychain_denied", "locked": "keychain_locked",
                      "invalid": "keychain_invalid"}
 
@@ -102,8 +117,9 @@ def _config(host, serial):
 class PrinterSetup:
     """One saved printer registration and its active read-only clients."""
 
-    def __init__(self, store, *, vault=None, link_factory=None, camera_factory=None):
+    def __init__(self, store, *, vault=None, link_factory=None, camera_factory=None, ca_file=None):
         self.store = store
+        self._ca_file = ca_file
         self._vault = vault if vault is not None else MacKeychain()
         self._link_factory = link_factory or self._default_link
         self._camera_factory = camera_factory or self._default_camera
@@ -187,6 +203,8 @@ class PrinterSetup:
                     pass
 
     def _activate(self, config, secret, camera_enabled):
+        if self._ca_file:
+            config.ca_file = self._ca_file
         self._stop_clients()
         link = camera = None
         try:

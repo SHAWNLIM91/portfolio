@@ -23,10 +23,11 @@ def send_current(service, snapshot, stopping):
         service.send_alert(*due, current=lambda: not stopping.is_set() and eligible_reminder(snapshot) == due)
 
 
-def watch_push(service, snapshot, stopping):
+def watch_push(service, snapshot, stopping, *, fleet=None):
     while not stopping.wait(5):
-        try:
-            send_current(service, snapshot, stopping)
-        except Exception:  # Keep polling if the local store or transport is temporarily unavailable.
-            if stopping.wait(5):
-                break
+        sources = (app.remote_snapshot for app in fleet.members()) if fleet else (snapshot,)
+        for read in sources:
+            try:
+                send_current(service, read, stopping)
+            except Exception:  # A single unavailable printer must not starve the others.
+                continue

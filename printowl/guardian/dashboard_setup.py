@@ -30,16 +30,19 @@ _FAILURE = {
 }
 
 
-def printer_settings(profile, available, context, *, cli_override=False):
+def printer_settings(profile, available, context, *, cli_override=False, adding=False, windows=False):
     profile = profile or {}
     host = escape(profile.get("host", ""))
     serial = escape(profile.get("serial", ""))
     checked = " checked" if profile.get("camera_enabled", True) else ""
     required = "" if profile else " required"
     hint = ("저장된 코드 사용" if profile else "프린터 화면의 LAN Access Code")
+    action = "/printer/add" if adding else "/printer/register"
+    if adding:
+        context += "<label>프린터 이름<input name='name' placeholder='예: 작업실 2호' maxlength='28' required></label>"
     if available:
         forms = (
-            "<form class='printer-form' method='post' action='/printer/register' autocomplete='off'>" + context
+            f"<form class='printer-form' method='post' action='{action}' autocomplete='off'>" + context
             + f"<label>프린터 IP<input name='host' value='{host}' placeholder='예: 192.168.1.50'"
             " maxlength='48' spellcheck='false' required></label>"
             + f"<label>일련번호<input name='serial' value='{serial}' autocapitalize='characters'"
@@ -48,7 +51,8 @@ def printer_settings(profile, available, context, *, cli_override=False):
             f" autocomplete='new-password' maxlength='64'{required}></label>"
             + "<div class='printer-save-row'>"
             f"<label class='printer-checkbox'><input type='checkbox' name='camera' value='on'{checked}>카메라 수신</label>"
-            "<button type='submit'>연결 정보 저장</button></div></form>"
+            + ("<button type='submit'>프린터 추가</button>" if adding else "<button type='submit'>연결 정보 저장</button>")
+            + "</div></form>"
         )
         if profile:
             forms += ("<div class='printer-actions'><form method='post' action='/printer/retry'>"
@@ -56,11 +60,18 @@ def printer_settings(profile, available, context, *, cli_override=False):
                       "<form method='post' action='/printer/remove' onsubmit=\"return confirm('저장한 프린터 연결 정보를 삭제할까요?')\">"
                       + context + "<button class='sec' type='submit'>등록 해제</button></form></div>")
         hint_text = "<p class='note'>LAN Access Code는 이 Mac의 키체인에 저장됩니다.</p>"
+        if windows:
+            hint_text = "<p class='note'>LAN Access Code는 이 Windows 서버에서 DPAPI로 암호화해 저장됩니다.</p>"
+        if adding:
+            hint_text += "<p class='note'>이름은 원격 앱에도 표시됩니다. IP, 일련번호, 코드를 이름에 넣지 마세요.</p>"
     else:
         forms = ""
-        note = ("터미널에서 지정한 연결 정보를 사용 중입니다." if cli_override
+        note = ("서버 시작 시 지정한 첫 프린터를 사용 중입니다." if cli_override and windows
+                else "터미널에서 지정한 연결 정보를 사용 중입니다." if cli_override
                 else "이 설치 환경에서는 Mac 키체인을 이용한 앱 등록을 사용할 수 없습니다.")
         hint_text = f"<p class='note'>{escape(note)}</p>"
+    if adding:
+        return ("<section class='wide' id='printer-add'><h2>프린터 추가</h2>" + forms + hint_text + "</section>")
     return ("<section class='wide' id='printer-connection'><h2>프린터 등록</h2>"
             f"{forms}{hint_text}</section>")
 

@@ -409,8 +409,55 @@ enum NativePushAction: String, Equatable {
     case status, register, unregister, test
 }
 
+struct PrinterChoice: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let state: String
+    let progress_pct: Double?
+    let alert: Bool
+
+    static func valid(_ id: String) -> Bool {
+        id == "main" || (id.hasPrefix("p1s-") && id.utf8.count == 20 &&
+            id.utf8.dropFirst(4).allSatisfy { (48...57).contains($0) || (97...102).contains($0) })
+    }
+
+    var title: String {
+        let states = ["PRINTING": "출력 중", "IDLE": "대기", "PAUSED": "일시정지",
+                      "COMPLETED": "완료", "FAILED": "실패", "CANCELED": "취소"]
+        let progress = progress_pct.flatMap { (0...100).contains($0) ? " \(Int($0))%" : nil } ?? ""
+        return (alert ? "경고 · " : "") + name + " · " + (states[state] ?? "수신 대기") + progress
+    }
+}
+
 @MainActor
 final class PrinterMonitor: ObservableObject {
+    private let printerID: String
+
+    init(printerID: String = "main") {
+        self.printerID = printerID
+    }
+
+    private func scoped(_ url: URL) throws -> URL {
+        if printerID == "main" || url.path.hasPrefix("/api/v1/apns/") ||
+            ["/api/v1/printers", "/api/v1/version"].contains(url.path) { return url }
+        guard PrinterChoice.valid(printerID),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw MonitorError.invalidResponse
+        }
+        components.percentEncodedPath = "/p/" + printerID + components.percentEncodedPath
+        guard let scoped = components.url else { throw MonitorError.invalidResponse }
+        return scoped
+    }
+
+    func directory(_ endpoint: MonitorEndpoint) async throws -> [PrinterChoice] {
+        struct Directory: Decodable { let printers: [PrinterChoice] }
+        let data = try await fetch(endpoint.url(path: "/api/v1/printers"), mimeType: "application/json", sizeLimit: 65536)
+        let choices = try JSONDecoder().decode(Directory.self, from: data).printers
+        guard choices.first?.id == "main", choices.allSatisfy({ PrinterChoice.valid($0.id) }),
+              Set(choices.map(\.id)).count == choices.count else { throw MonitorError.invalidResponse }
+        return choices
+    }
+
     @Published private(set) var response: MonitorResponse?
     @Published private var displayedFrame: DisplayedFrame?
     @Published private(set) var frameLoadingFailed = false
@@ -648,7 +695,7 @@ final class PrinterMonitor: ObservableObject {
     private func post<T: Encodable>(_ body: T, url: URL, origin: String, using alternative: URLSession? = nil) async throws -> Data {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: try scoped(url))
         request.httpMethod = "POST"
         request.setValue(origin, forHTTPHeaderField: "Origin")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -748,7 +795,7 @@ final class PrinterMonitor: ObservableObject {
     }
 
     private func fetch(_ url: URL, mimeType: String, sizeLimit: Int) async throws -> Data {
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: try scoped(url))
         request.httpMethod = "GET"
         request.setValue(mimeType, forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
