@@ -65,6 +65,11 @@ CREATE TABLE IF NOT EXISTS incident_events (
     created_at TEXT NOT NULL,
     UNIQUE (incident_id, kind, detail)
 );
+CREATE TABLE IF NOT EXISTS vision_examples (
+    device TEXT NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('pending','normal')),
+    incident_id TEXT NOT NULL, frame_id TEXT NOT NULL, jpeg BLOB NOT NULL, saved_at TEXT NOT NULL,
+    PRIMARY KEY (device, stage)
+);
 CREATE TABLE IF NOT EXISTS pause_attempts (
     device_id TEXT NOT NULL, job_id TEXT NOT NULL, incident_id TEXT NOT NULL,
     claimed_at TEXT NOT NULL, adapter TEXT NOT NULL,
@@ -520,8 +525,56 @@ class Store:
                 "INSERT INTO incident_events (incident_id, job_key, source, kind, observed_at, detail, created_at)"
                 " SELECT ?, ?, 'live-lan', 'vision_live_alert', ?, ?, ?"
                 " WHERE NOT EXISTS (SELECT 1 FROM incident_events WHERE incident_id = ? AND kind = 'vision_live_alert')",
-                (alert["id"], job_key, alert["received_at"], detail, now_iso(), alert["id"]),
+                (alert["id"], job_key, alert["received_at"], detail, datetime.now(timezone.utc).isoformat(), alert["id"]),
             )
+
+    def stage_vision_example(self, device, incident_id, frame_id, jpeg):
+        """Only the second frame of a newly confirmed alert is a review candidate."""
+        if (not device or not isinstance(jpeg, bytes) or not 4 < len(jpeg) <= 8 * 1024 * 1024
+                or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")
+                or hashlib.sha256(jpeg).hexdigest() != frame_id):
+            return False
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO vision_examples VALUES (?, 'pending', ?, ?, ?, ?)",
+                (device, incident_id, frame_id, jpeg, now_iso()))
+        return True
+
+    def vision_example(self, device, *, pending=None):
+        stage = "pending" if pending else "normal"
+        row = self._one("SELECT incident_id, frame_id, jpeg FROM vision_examples WHERE device=? AND stage=?",
+                        (device, stage))
+        if not row or (pending and row["incident_id"] != pending):
+            return None
+        return row["jpeg"] if hashlib.sha256(row["jpeg"]).hexdigest() == row["frame_id"] else None
+
+    def vision_example_stage(self, device, incident_id):
+        row = self._one("SELECT stage FROM vision_examples WHERE device=? AND incident_id=?",
+                        (device, incident_id))
+        return row["stage"] if row else None
+
+    def forget_example(self, device):
+        with self._lock:
+            self._conn.execute("DELETE FROM vision_examples WHERE device=? AND stage='normal'", (device,))
+
+    def expire_pending_examples(self, cutoff):
+        with self._lock:
+            self._conn.execute("DELETE FROM vision_examples WHERE stage='pending' AND saved_at < ?", (cutoff,))
+
+    def review_vision(self, device, event, at):
+        """Commit the user's decision and the precise matching photo as one transaction."""
+        incident = event["incident_id"]
+        frames = event["detail"].get("frame_ids") or []
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            saved = False
+            if frames and self.vision_example(device, pending=incident):
+                saved = self._conn.execute(
+                    "UPDATE OR REPLACE vision_examples SET stage='normal', saved_at=?"
+                    " WHERE device=? AND stage='pending' AND incident_id=? AND frame_id=?",
+                    (at, device, incident, frames[-1])).rowcount == 1
+            self.record_event(incident, "vision_review_normal", {"decision": "normal", "example_saved": saved},
+                              source="live-lan", job_key=event["job_key"], observed_at=at)
 
     # ---- pause attempts -----------------------------------------------
     def claim_attempt(self, device_id, job_id, incident_id, *, adapter, at):

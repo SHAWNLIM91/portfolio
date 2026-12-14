@@ -18,7 +18,7 @@ import traceback
 from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
-from guardian import __version__, harness
+from guardian import __version__, harness, vision_pause
 from guardian.auto_vision import AutoVision, VisionSample, alert_id
 from guardian.dashboard_observation import (CAMERA_POLL_SCRIPT, OBSERVATION_CSS, camera_panel, local_time, render_weather,
                                             weather_metadata, weather_readings, weather_settings)
@@ -40,7 +40,7 @@ from guardian.store import (
     MAINTENANCE_KINDS, MAINTENANCE_PARTS, HourBaselineConflict, Store, latest_replacement, maintenance_datetime,
 )
 from guardian.studio import StudioLauncher
-from guardian.vision_review import review_status
+from guardian.vision_review import review_status, review_notice
 from guardian.weather import WeatherService
 from print_guardian import evaluate, timestamp
 
@@ -77,7 +77,7 @@ SOURCE = {"mock": "모의", "replay": "재생", "live": "Live(정규화 입력)"
 # POST paths that must carry a same-origin ``Origin`` header (not just "absent or equal").
 SAME_ORIGIN_REQUIRED = {
     "/studio/open", "/camera/vision", "/weather/location", "/weather/clear", "/weather/record",
-    "/printer/add", "/printer/register", "/printer/retry", "/printer/remove", "/microsd/checks",
+    "/vision/normal", "/vision/forget", "/printer/add", "/printer/register", "/printer/retry", "/printer/remove", "/microsd/checks",
 }
 TRANSPORT = {"accepted": "통신 수락", "failed": "전송 실패", "unknown": "전송 결과 미확인", None: "미전송"}
 VERIFICATION = {"paused_observed": "일시정지 관측 · 검증 완료", "unknown": "결과 미확인", "failed": "실패", None: "—"}
@@ -290,7 +290,7 @@ def link_rows(snapshot):
 
 class App:
     def __init__(self, store, *, max_age=30, rules=None, link=None, studio=None, camera=None, weather=None,
-                 printer_setup=None):
+                 printer_setup=None, pause_enabled=False, pause_adapter=None):
         self.store = store
         self.fleet = None
         self.printer_id = "main"
@@ -303,10 +303,15 @@ class App:
         self.weather = weather or WeatherService(store)
         self._vision_lock = Lock()
         self._vision_review_lock = Lock()
+        self.pause_enabled = pause_enabled is True
+        self.pause_adapter = pause_adapter
+        self.next_example_cleanup = datetime.min.replace(tzinfo=timezone.utc)
+        self._reference_failed = False
         self._vision_result = None
         self.push_sends = None
         self.push_delivery = None
-        self.auto_vision = AutoVision(self._vision_sample, self._record_vision_alert, analyze=self._analyze_automatically)
+        self.auto_vision = AutoVision(self._vision_sample, self._record_vision_alert, analyze=self._analyze_automatically,
+                                      record_evidence=self._record_vision_alert)
 
     def _connections(self):
         return self.printer_setup.active() if self.printer_setup else self._static_connections
@@ -328,7 +333,24 @@ class App:
 
     def _analyze_automatically(self, jpeg):
         with self._vision_lock:
+            reference = self.store.vision_example(self._printer_key())
+            if reference:
+                result = analyze_frame(jpeg, reference=reference)
+                self._reference_failed = bool(result.get("error"))
+                if not self._reference_failed:
+                    return result
+                # Older local models may reject more than one image.
             return analyze_frame(jpeg)
+
+    def vision_evidence(self, incident_id):
+        with self._vision_review_lock:
+            alert = self.remote_snapshot()["vision"]["alert"]
+            if not alert or alert["id"] != incident_id or alert.get("reviewed_normal") is not False:
+                return None
+            return self.store.vision_example(self._printer_key(), pending=incident_id)
+
+    def check_vision_pause(self):
+        vision_pause.tick(self)
 
     @staticmethod
     def _latest_vision_review(events):
@@ -337,7 +359,7 @@ class App:
                        and entry["kind"] == "vision_review_normal"), None)
         return incident, normal
 
-    def _record_vision_alert(self, job_key, alert):
+    def _record_vision_alert(self, job_key, alert, sample=None):
         with self._vision_review_lock:
             incident, normal = self._latest_vision_review(self.store.list_events(job_key=job_key))
             if incident and not normal:
@@ -349,7 +371,16 @@ class App:
                 if timestamp(alert["received_at"]) <= reviewed_at:
                     return False
                 alert["id"] = alert_id(f'{job_key}:{incident["incident_id"]}')
+            device = self._printer_key()
+            if sample:
+                active = self.link.active_print() if self.link else None
+                if (not active or f"live-lan:{active[0]}" != job_key or active[1].isoformat() != sample.segment
+                        or sample.frame_id != alert["frame_ids"][-1]):
+                    return False
+                alert["segment"] = sample.segment
             self.store.record_live_vision_alert(job_key, alert)
+            if sample:
+                self.store.stage_vision_example(device, alert["id"], sample.frame_id, sample.jpeg)
             return alert
 
     def mark_vision_normal(self, incident_id):
@@ -363,9 +394,8 @@ class App:
             if not incident or incident["incident_id"] != incident_id:
                 return False
             if not normal:
-                self.store.record_event(incident_id, "vision_review_normal", {"decision": "normal"},
-                                        source="live-lan", job_key=state["job_key"],
-                                        observed_at=datetime.now(timezone.utc).isoformat())
+                self.store.review_vision(self._printer_key(), incident, datetime.now(timezone.utc).isoformat())
+                self._reference_failed = False
                 self.auto_vision.resume_after_review(state["job_key"], incident_id)
             return True
 
@@ -378,7 +408,8 @@ class App:
             "received_at": auto.get("received_at"),
             "alert": {key: alert.get(key) for key in ("id", "title", "detail", "received_at", "reviewed_normal",
                                                      "reminder_number", "pause_ready", "sent_reminders", "delivered_reminders",
-                                                     "pause_blockers")} if alert else None,
+                                                     "pause_blockers", "pause_outcome", "remaining_seconds",
+                                                     "example", "reference_failed", "notice")} if alert else None,
         }}
 
     @staticmethod
@@ -392,12 +423,15 @@ class App:
 
     def remote_view(self, section, month=None, page=1):
         state = self._lan_state(read_only=True) if section in {"dashboard", "preflight", "jobs"} else None
-        device_key = self._microsd_device_key() if section == "preflight" else None
+        device_key = self._printer_key() if section == "preflight" else None
         checks = self.store.microsd_checks(device_key) if device_key else None
         return mobile_view(section, store=self.store, state=state, weather=self.weather.snapshot, month=month, page=page,
                            microsd_checks=checks)
 
     def _microsd_device_key(self):
+        return self._printer_key()
+
+    def _printer_key(self):
         link = self.link
         return sha256(link.config.serial.upper().encode("ascii")).hexdigest() if link else None
 
@@ -471,7 +505,7 @@ class App:
             result["camera_link"] = camera.snapshot()
         return result
 
-    def _lan_state(self, *, read_only=False):
+    def _lan_state(self, *, read_only=False, checking_claim=None):
         """Evaluate the LAN link document. Auto-pause is forced off: this path is notification-only."""
         link, camera = self._connections()
         base = {"scenario": "lan", "title": CATALOGUE["lan"]["title"], "source": "live-lan", "mode": "live",
@@ -507,8 +541,20 @@ class App:
                 if incident:
                     sent = self._vision_notification_slots(self.push_sends, incident["incident_id"])
                     delivered = self._vision_notification_slots(self.push_delivery, incident["incident_id"])
+                    key, identity = self._printer_key(), incident["incident_id"]
+                    active = link.active_print()
+                    continuous = bool(active and active[0] == result["job_id"]
+                                      and not active[0].startswith("lan-run:")
+                                      and active[1].isoformat() == incident["detail"].get("segment"))
+                    outcome = (None if checking_claim == identity else
+                               vision_pause.outcome(self.store, key, result["job_id"], incident, result["events"]))
                     alert = review_status(incident, normal, auto, at=at, window=self.auto_vision.window,
-                                          sent=sent, delivered=delivered)
+                                          sent=sent, delivered=delivered, enabled=self.pause_enabled,
+                                          verified=vision_pause.verified_for(self.pause_adapter, link),
+                                          continuous=continuous, outcome=outcome,
+                                          example=self.store.vision_example_stage(key, identity))
+                    alert["reference_failed"] = self._reference_failed
+                    alert["notice"] = review_notice(alert)
                 result["auto_vision"] = dict(auto, alert=alert or auto["alert"])
         result["notes"] = ["P1S LAN 보고와 로컬 카메라를 사용하는 알림 전용 모드입니다."]
         return result
@@ -658,7 +704,7 @@ class App:
         if scenario == "lan" and self._poll_status(scenario):
             storage = ("<div id='dashboard-live' data-refresh='/ui/storage'>" + storage + "</div>"
                        "<p class='banner' role='status' id='refresh-feedback' hidden>장비 관측 화면 갱신 지연</p>")
-        device_key = self._microsd_device_key() if scenario == "lan" else None
+        device_key = self._printer_key() if scenario == "lan" else None
         checks = render_manual_storage_card(self.store.microsd_checks(device_key), device_key, context) if device_key else ""
         record = storage_history(self.store)
         rows = "".join("<dt>%s</dt><dd>%s</dd>" % (e(row["label"]), e(row["value"])) for row in record["rows"])
@@ -667,6 +713,24 @@ class App:
             e(record["title"]), "<dl class='kv'>" + rows + "</dl>" if rows else "", notes,
             e(view_url(scenario, auto_pause, "maintenance") + "#maintenance-records")))
         return "<div class='view-grid'>" + storage + checks + weather + log + "</div>"
+
+    @staticmethod
+    def _vision_card(state):
+        alert = (state.get("auto_vision") or {}).get("alert")
+        if not alert or "notice" not in alert:
+            return ""
+        html = f"<section class='panel'><h2>Vision 확인</h2><p>{e(alert['notice'])}</p>"
+        if not alert["reviewed_normal"]:
+            seconds = alert["remaining_seconds"]
+            label = f" · 30분까지 {seconds // 60:02}:{seconds % 60:02}" if seconds else ""
+            html += f"<p>알림 발송 {alert['sent_reminders']}/6{label}</p>"
+            identity = e(alert["id"])
+            if alert["example"] == "pending":
+                html += (f"<img src='/vision/evidence.jpg?incident={identity}' alt='경고 판독 사진' style='width:100%'>"
+                         "<p>정상 확인 시 이 사진을 로컬 판독의 정상 예시로 저장합니다.</p>")
+            html += (f"<form method='post' action='/vision/normal' onsubmit=\"return confirm('정상으로 확인할까요?')\">"
+                     f"<input type='hidden' name='incident_id' value='{identity}'><button>정상으로 표시</button></form>")
+        return html + "</section>"
 
     def _print_view(self, state, auto_pause):
         scenario = state["scenario"]
@@ -680,7 +744,7 @@ class App:
         camera_html = print_camera(data["camera"], camera["vision"], context, live=live)
         return ("<div class='print-grid'>"
                 f"{camera_html}"
-                f"<div id='dashboard-live' class='print-summary'{refresh_attr}>{render_print_status(data, alert)}</div></div>"
+                f"<div id='dashboard-live' class='print-summary'{refresh_attr}>{self._vision_card(state)}{render_print_status(data, alert)}</div></div>"
                 f"{self._setup_link(state)}"
                 "<p class='banner' role='status' id='refresh-feedback' hidden>출력 상태 갱신 지연 · 마지막 화면을 표시합니다.</p>")
 
@@ -702,6 +766,11 @@ class App:
         setup = self.printer_setup
         printer = printer_settings(setup.saved() if setup else None, bool(setup and setup.supported), context,
                                    cli_override=not setup and bool(self.link), windows=sys.platform == "win32")
+        if self.store.vision_example(self._printer_key()):
+            printer += ("<section class='wide'><h2>Vision 정상 예시</h2>"
+                        "<p>이 프린터에서 정상으로 확인한 최근 사진 한 장을 로컬 판독에 사용합니다.</p>"
+                        "<form method='post' action='/vision/forget'><button class='sec'>정상 예시 삭제</button>"
+                        "</form></section>")
         if self.fleet and self.fleet.can_add():
             printer += printer_settings(None, True, context, adding=True, windows=sys.platform == "win32")
         if self.fleet and self.fleet.restore_error:
@@ -1081,8 +1150,17 @@ class App:
         scenario = form.get("scenario", DEFAULT_SCENARIO)
         scenario = scenario if scenario in CATALOGUE else DEFAULT_SCENARIO
         auto = form.get("auto_pause", "off") == "on"
+        if path == "/vision/normal":
+            if self.mark_vision_normal(form.get("incident_id")):
+                return view_url("lan", False, "print", msg="정상 확인을 저장하고 이 사건의 알림을 종료했습니다.")
+            return view_url("lan", False, "print", msg="작업 또는 경고가 바뀌었습니다.", msg_level="warn")
+        if path == "/vision/forget":
+            with self._vision_review_lock:
+                self.store.forget_example(self._printer_key())
+                self._reference_failed = False
+            return view_url("lan", False, "settings", msg="저장된 정상 예시를 삭제했습니다.")
         if path == "/microsd/checks":
-            device_key = self._microsd_device_key()
+            device_key = self._printer_key()
             if scenario != "lan" or not device_key or form.get("device_key") != device_key:
                 return view_url("lan", False, "preflight", msg="등록된 프린터의 점검 화면을 다시 열어 주세요.", msg_level="warn")
             read, write = form.get("read"), form.get("write")
@@ -1250,7 +1328,7 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/ui/print-status" and scenario in {"live", "lan"}:
                 state = self.app.state(scenario, False)
                 data = mobile_snapshot(state)
-                self._send(HTTPStatus.OK, render_print_status(data, overview_alert(state, data["status_fresh"])))
+                self._send(HTTPStatus.OK, self.app._vision_card(state) + render_print_status(data, overview_alert(state, data["status_fresh"])))
             elif url.path == "/ui/printer-diagnostics":
                 self._send(HTTPStatus.OK, self.app.printer_diagnostics())
             elif url.path == "/ui/storage":
@@ -1265,6 +1343,10 @@ class Handler(BaseHTTPRequestHandler):
                                                       "snapshot": snapshot, "rows": link_rows(snapshot)},
                                                      ensure_ascii=False, indent=2, default=str),
                            "application/json; charset=utf-8")
+            elif url.path == "/vision/evidence.jpg":
+                jpeg = self.app.vision_evidence(query.get("incident"))
+                self._send(HTTPStatus.OK if jpeg else HTTPStatus.NOT_FOUND, jpeg or b"", "image/jpeg",
+                           {"Cross-Origin-Resource-Policy": "same-origin", "X-Content-Type-Options": "nosniff"})
             elif url.path == "/api/camera":
                 self._send(HTTPStatus.OK, json.dumps(self.app.camera_status(), ensure_ascii=False),
                            "application/json; charset=utf-8", {"Cross-Origin-Resource-Policy": "same-origin"})
@@ -1357,7 +1439,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
 
     store = Store(db_path)
     link = camera = server = setup = remote = remote_thread = app = push_thread = None
-    fleet = native_push = ntfy_push = None
+    fleet = native_push = ntfy_push = push_service = None
     push_stopping = Event()
     try:
         link = LiveLink(lan_config, secret, store) if lan_config is not None else None
@@ -1396,7 +1478,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
                                             save_hours=app.store.save_hour_baseline,
                                             register_maintenance=app.store.register_remote_maintenance,
                                             update_maintenance=app.store.update_maintenance,
-                                            mark_vision_normal=app.mark_vision_normal,
+                                            mark_vision_normal=app.mark_vision_normal, evidence=app.vision_evidence,
                                             native_push=native_push, ntfy_push=ntfy_push,
                                             fleet=fleet, **remote_config)
             except (OSError, ValueError) as error:
@@ -1416,9 +1498,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
                     app.push_delivery = native_push.delivered_slots
                 if push_service is not None:
                     app.push_sends = push_service.sent_slots
-                    push_thread = Thread(target=watch_push, args=(push_service, app.remote_snapshot, push_stopping),
-                                         kwargs={"fleet": fleet}, daemon=True, name="printowl-push")
-                    push_thread.start()
+
         if setup:
             setup.start_saved()
         address = "http://%s:%d/" % (host, server.server_address[1])
@@ -1434,6 +1514,10 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
             camera.start()
         app.auto_vision.start()
         fleet.restore()
+        from guardian.push_monitor import watch_push
+        push_thread = Thread(target=watch_push, args=(push_service, app.remote_snapshot, push_stopping),
+                             kwargs={"fleet": fleet}, daemon=True, name="printowl-push")
+        push_thread.start()
         if on_ready:
             on_ready(server.server_address[1])
         if open_browser:

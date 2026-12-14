@@ -134,6 +134,23 @@ class RemoteReadTests(unittest.TestCase):
         self.assertIsNone(main.hour_baseline())
         self.assertEqual(self.write(base + "/printer/add", {})[0], 405)
 
+    def test_only_authenticated_viewer_can_get_current_review_photo(self):
+        evidence = Mock(return_value=JPEG)
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame, evidence=evidence)
+        (_, self.handler), _ = server.call_args
+        path = "/api/v1/vision/evidence/" + VISION_ID + ".jpg"
+        self.assertEqual(self.request(path, owner=None)[0], 403)
+        self.assertEqual(self.request(path, owner="different")[0], 403)
+        self.assertEqual(self.request(path + "?other")[0], 404)
+        evidence.assert_not_called()
+        code, headers, photo = self.request(path)
+        self.assertEqual((code, photo), (200, JPEG))
+        self.assertIn(b"cache-control: no-store", headers)
+        evidence.assert_called_once_with(VISION_ID)
+        evidence.return_value = None
+        self.assertEqual(self.request(path)[0], 404)
+
     def test_server_release_discovery_is_authenticated_and_separate_from_apns_setup(self):
         path = "/api/v1/version"
         self.assertEqual(self.request(path, owner="guest@example.com")[0], 403)
@@ -484,6 +501,10 @@ class RemoteReadTests(unittest.TestCase):
         self.assertIn(b"cache-control: no-store", head)
         self.assertIn(b"/api/v1/print", body)
         self.assertIn(b"/api/v1/frame.jpg?frame=", body)
+        self.assertIn(b"img-src blob:", head)
+        self.assertIn(b"fetch(printerBase + '/api/v1/vision/evidence/", body)
+        self.assertIn(b"photo.src = current.url", body)
+        self.assertNotIn(b"photo.src = printerBase", body)
         for section in ("print", "dashboard", "preflight", "jobs", "materials", "maintenance", "settings"):
             self.assertIn(f'href="#{section}"'.encode(), body)
         self.assertIn(b"/api/v1/views/", body)

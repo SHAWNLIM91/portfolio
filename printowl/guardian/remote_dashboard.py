@@ -89,6 +89,8 @@ progress { width: 100%; height: .65rem; display: block; margin: .2rem 0 .65rem; 
 #vision p { margin-top: .4rem; }
 #vision.alert { border-color: #be96ff; background: #322440; }
 #normal-review { margin-top: .65rem; }
+#review-photo { width: 100%; border-radius: .6rem; display: block; }
+#vision-cycle { font-variant-numeric: tabular-nums; font-weight: 650; color: var(--accent); }
 @media (max-width: 850px) { .print-grid { grid-template-columns: 1fr; } }
 @media (max-width: 650px) {
   .layout { grid-template-columns: minmax(0, 1fr); }
@@ -281,6 +283,44 @@ function renderStatus(print) {
   renderRows(byID('print-details'), rows);
 }
 
+let evidence = null;
+function clearEvidence() {
+  const photo = byID('review-photo');
+  photo.hidden = true;
+  photo.removeAttribute('src');
+  if (evidence?.url) URL.revokeObjectURL(evidence.url);
+  evidence = null;
+}
+
+async function showEvidence(incident) {
+  if (incident && evidence?.incident === incident) return;
+  clearEvidence();
+  if (!incident) return;
+  const current = {incident, url: null};
+  evidence = current;
+  const hint = byID('review-hint');
+  hint.textContent = '경고 사진을 가져오는 중입니다.';
+  try {
+    const response = await fetch(printerBase + '/api/v1/vision/evidence/' + incident + '.jpg',
+      {cache: 'no-store', signal: AbortSignal.timeout(4000)});
+    if (!response.ok) throw new Error('unavailable');
+    const blob = await response.blob();
+    if (blob.type !== 'image/jpeg') throw new Error('invalid');
+    if (evidence !== current) return;
+    current.url = URL.createObjectURL(blob);
+    const photo = byID('review-photo');
+    photo.src = current.url;
+    await photo.decode();
+    if (evidence !== current) return;
+    photo.hidden = false;
+    hint.textContent = '경고 판독 사진 · 정상 확인 시 이 사진을 다음 로컬 판독의 정상 예시로 저장합니다.';
+  } catch {
+    if (evidence !== current) return;
+    clearEvidence();
+    hint.textContent = '경고 사진을 불러오지 못했습니다. 확인하기 전에 연결을 점검하세요.';
+  }
+}
+
 function renderVision(vision) {
   const alert = vision.alert;
   const reviewedNormal = alert?.reviewed_normal === true;
@@ -290,7 +330,16 @@ function renderVision(vision) {
     unavailable: '비전 감시 연결 확인 필요', disabled: '자동 감시 꺼짐' };
   byID('vision-detail').textContent = reviewedNormal ? '이 경고의 반복 알림을 종료했습니다.' : alert?.detail || (vision.observation ? `모델 소견 · ${vision.observation}` :
     states[vision.state] || '감시 상태 확인 중');
+  const seconds = alert?.remaining_seconds;
+  const left = Number.isInteger(seconds) && seconds > 0 ?
+    ' · 30분까지 ' + Math.floor(seconds / 60) + '분 ' + String(seconds % 60).padStart(2,'0') + '초' : '';
+  byID('vision-cycle').textContent = alert && !reviewedNormal && Number.isInteger(alert.sent_reminders) ?
+    '알림 발송 ' + alert.sent_reminders + '/6' + left : '';
+  byID('vision-notice').textContent = alert?.notice || '';
   const nextAlert = reviewedNormal ? null : (alert?.id ?? null);
+  const pending = alert?.example === 'pending' && /^vision-loose-[0-9a-f]{24}$/.test(nextAlert);
+  showEvidence(pending ? nextAlert : null);
+  byID('review-hint').hidden = !pending;
   if (nextAlert !== alertID) byID('normal-status').textContent = '';
   alertID = nextAlert;
   if (reviewID !== alertID) reviewID = null;
@@ -368,6 +417,10 @@ async function poll() {
     byID('normal-review').hidden = true;
     byID('normal-confirmation').hidden = true;
     byID('normal-status').textContent = '';
+    clearEvidence();
+    byID('review-hint').hidden = true;
+    byID('vision-cycle').textContent = '';
+    byID('vision-notice').textContent = '';
     reviewID = alertID = null;
   } finally {
     setTimeout(poll, 2000);
@@ -612,6 +665,7 @@ byID('normal-confirm').addEventListener('click', async event => {
   button.disabled = true;
   try {
     await json('/api/v1/vision/normal', {incident_id: reviewID});
+    if (!reviewID || reviewID !== alertID) return;
     renderVision({alert: {reviewed_normal: true}});
     byID('normal-status').textContent = '정상 확인을 저장했습니다.';
   } catch {
@@ -652,6 +706,9 @@ _PAGE = f"""<!doctype html>
         <dl class="detail" id="print-details"></dl>
       </section>
       <section id="vision"><h2 id="vision-title">자동 비전 감시</h2><p id="vision-detail" class="status">감시 상태 확인 중</p>
+        <p id="vision-cycle"></p><p class="status" id="vision-notice"></p>
+        <img hidden id="review-photo" alt="경고를 확정한 사진">
+        <p hidden class="status" id="review-hint">경고 판독 사진 · 정상 확인 시 이 사진을 다음 로컬 판독의 정상 예시로 저장합니다.</p>
         <button id="normal-review" type="button" hidden>정상으로 표시</button>
         <div id="normal-confirmation" hidden><p class="status">이 경고의 반복 알림을 종료할까요?</p>
           <button id="normal-confirm" class="primary" type="button">정상 확인</button>

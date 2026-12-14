@@ -267,6 +267,10 @@ struct VisionAlert: Decodable {
     let reminderNumber: Int?
     let sentReminders: Int?
     let pauseBlockers: [String]?
+    let remainingSeconds: Int?
+    let example: String?
+    let notice: String?
+    let pauseOutcome: String?
 }
 
 struct SpoolFormFields: Encodable, Equatable {
@@ -660,6 +664,16 @@ final class PrinterMonitor: ObservableObject {
         if let record, receipt.maintenance_id != record.id || (receipt.revision ?? -1) < record.revision {
             throw MonitorError.invalidResponse
         }
+    }
+
+    func reviewPhoto(_ id: String, endpoint: MonitorEndpoint) async throws -> UIImage {
+        guard id.utf8.count == 37, id.range(of: "^vision-loose-[0-9a-f]{24}$", options: .regularExpression) != nil else {
+            throw MonitorError.invalidResponse
+        }
+        let url = try endpoint.url(path: "/api/v1/vision/evidence/" + id + ".jpg")
+        let data = try await fetch(url, mimeType: "image/jpeg", sizeLimit: 2 * 1024 * 1024)
+        guard let image = UIImage(data: data) else { throw MonitorError.invalidResponse }
+        return image
     }
 
     func markNormal(_ incidentID: String, endpoint: MonitorEndpoint) async throws {

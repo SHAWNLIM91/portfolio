@@ -52,6 +52,15 @@ class TestLocalVision(unittest.TestCase):
         self.assertNotIn("tools", body)
         self.assertEqual(base64.b64decode(body["messages"][0]["images"][0]), JPEG)
 
+    def test_reviewed_reference_is_first_and_never_replaces_current_frame(self):
+        self.responses.side_effect = [self.respond(LOCAL_MODEL), self.respond(reply("loose_filament", "ok"))]
+        previous = b"\xff\xd8previous\xff\xd9"
+        result = analyze_frame(JPEG, reference=previous)
+        body = json.loads(self.http.return_value.request.call_args_list[-1].args[2])
+        self.assertEqual(list(map(base64.b64decode, body["messages"][0]["images"])), [previous, JPEG])
+        self.assertEqual(result["finding"], "loose_filament")
+        self.assertEqual(result["frame_id"], hashlib.sha256(JPEG).hexdigest())
+
     def test_windows_waits_longer_for_local_vision_and_honors_an_explicit_timeout(self):
         for options, expected in (({}, 180), ({"timeout": 75}, 75)):
             with self.subTest(options=options), patch("guardian.local_vision.platform", "win32"):

@@ -26,6 +26,14 @@
 
 **같은 작업 번호가 두 프린터에서 들어오면 어떻게 될까요?** 추가 프린터마다 [연결과 SQLite 저장소](guardian/fleet.py)를 분리하고 경고 ID에 기기 구분값을 넣었습니다. 한쪽에서 정상 확인을 눌러도 다른 쪽 경고는 남습니다. [설정과 등록 해제](docs/ALWAYS_ON.md#multiple) · [동시 수집 시험](tests/test_fleet.py)
 
+## 경고가 오탐이라면
+
+**경고 사진과 실시간 영상 비교 → 정상으로 표시 → 다음 판독에 같은 프린터의 정상 예시 반영**
+
+서버는 같은 작업에서 이상이 반복될 때 처음과 5·10·15·20·25분에 알립니다. 사용자가 오탐으로 확인하면 그 사건의 알림을 끝냅니다. 경고 사진 한 장을 로컬 모델에 참고 자료로 제시합니다. 가중치는 바뀌지 않으며 새 이상은 다시 알릴 수 있습니다. [사진 보관과 삭제](docs/ALWAYS_ON.md#review)
+
+30분에 서버가 여섯 번의 발송 수락과 최신 근거, 작업 연속성, 정상 확인 여부를 대조합니다. **실기 자동 일시정지는 꺼져 있습니다.** 검증된 모의 장비에서만 작업 ID를 지정해 한 번 요청하고, 통신 수락과 실제 상태 보고를 분리해 확인했습니다. [판단 코드](guardian/vision_pause.py) · [모의 시험](tests/test_vision_cycle.py)
+
 ## 만들면서 해결한 문제
 
 | 관찰한 현상 | 설계와 확인 방법 |
@@ -37,7 +45,7 @@
 
 ## 검증 범위
 
-공개 소스는 **0.2.0**입니다. iPhone은 빌드 10입니다. 실기 기록은 기존 P1S 한 대에서 확인한 결과입니다.
+Mac과 서버는 **0.2.2**, iPhone은 **0.2.1 빌드 11**입니다. 실기 기록은 기존 P1S 한 대에서 확인한 결과입니다.
 
 | 검증 방식 | 결과 |
 | --- | --- |
@@ -81,5 +89,7 @@ python3 -B -m unittest discover -s tests
 For a local demo, run the commands [above](#장비-없이-체험) inside the checkout. For hardware use, [build the Windows installer](packaging/windows/build_install.py), follow the [home server guide](docs/ALWAYS_ON.md) and point both clients to the same private HTTPS URL.
 
 [Multi-printer setup](docs/ALWAYS_ON.md#multiple) is available on Windows and macOS hosts. Independent job histories, cameras and alert reviews were tested with simulated printers. Hardware checks used a single P1S.
+
+After a false alarm, marking the incident normal ends its reminders. The local model uses the last confirmed example for that printer alongside the next frame. No model weights change. Only a simulated job-conditional adapter was tested at the 30-minute deadline.
 
 Cellular monitoring, normal-print inference, cross-device edits and a locked-screen ntfy test were verified on hardware. Repeated anomalies were simulated. The printer integration is read-only and automatic pause is disabled.

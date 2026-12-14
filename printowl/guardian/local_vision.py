@@ -93,7 +93,24 @@ def _finding(reply):
     return {"finding": finding, "quality": quality, "observation": observation}
 
 
-def analyze_frame(jpeg, *, timeout=None):
+def _image_message(jpeg, reference):
+    prompt = PROMPT
+    images = [jpeg]
+    if reference is not None:
+        if (not isinstance(reference, bytes) or not 4 < len(reference) <= MAX_FRAME_BYTES
+                or not reference.startswith(b"\xff\xd8") or not reference.endswith(b"\xff\xd9")):
+            raise ValueError("Invalid reference")
+        images.insert(0, reference)
+        prompt = (
+            "There are two ordered images. Image 1 is a past false alarm the operator labelled NORMAL. "
+            "Use it only as an example of ordinary geometry. Judge ONLY image 2 (the current frame) "
+            "independently using the following criteria. Similarity alone never proves normality. "
+            "Check for new or different loose strands even when the background looks the same. "
+            "Do not use image 1 to fill in obscured or uncertain regions of image 2. " + PROMPT)
+    return {"role": "user", "content": prompt, "images": [base64.b64encode(image).decode("ascii") for image in images]}
+
+
+def analyze_frame(jpeg, *, timeout=None, reference=None):
     """Return one model opinion for an in-memory JPEG and its SHA-256 evidence ID."""
     if timeout is None:
         # Boot Camp runs Ollama on the CPU. Image prompt evaluation alone can exceed 60 seconds.
@@ -114,8 +131,7 @@ def analyze_frame(jpeg, *, timeout=None):
                         "model": MODEL, "stream": False, "think": False, "keep_alive": "30s",
                         "options": {"temperature": 0, "num_predict": 192},
                         "format": SCHEMA,
-                        "messages": [{"role": "user", "content": PROMPT,
-                                      "images": [base64.b64encode(jpeg).decode("ascii")]}],
+                        "messages": [_image_message(jpeg, reference)],
                     })
                     result.update(_finding(reply))
                 else:

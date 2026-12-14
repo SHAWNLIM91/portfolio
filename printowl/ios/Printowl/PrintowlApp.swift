@@ -306,8 +306,10 @@ private struct MonitorScreen: View {
         ), titleVisibility: .visible, presenting: reviewCandidate) { alert in
             Button("정상으로 기록") { Task { await markNormal(alert) } }
             Button("돌아가기", role: .cancel) {}
-        } message: { _ in
-            Text("현재 경고의 반복 알림을 종료합니다.")
+        } message: { alert in
+            Text(alert.example == "pending"
+                 ? "이 경고의 알림을 종료하고 판독 사진 한 장을 집 서버에 정상 예시로 저장합니다."
+                 : "현재 경고의 반복 알림을 종료합니다.")
         }
     }
 
@@ -551,6 +553,9 @@ private struct MonitorScreen: View {
                 Label("사용자가 정상으로 확인함", systemImage: "checkmark.circle")
                     .font(.headline)
                     .foregroundStyle(Self.accent)
+                if alert.reviewedNormal == true, let notice = alert.notice {
+                    Text(notice).font(.footnote)
+                }
             } else {
                 Label(alert.title, systemImage: "exclamationmark.triangle.fill")
                     .font(.headline)
@@ -562,9 +567,19 @@ private struct MonitorScreen: View {
                 if let count = alert.sentReminders {
                     Text("알림 발송 \(count)/6").font(.footnote).foregroundStyle(.secondary)
                 }
-                if alert.pauseBlockers?.contains("control_unverified") == true {
-                    Text("자동 일시정지 대기 · P1S 제어 확인 필요")
-                        .font(.footnote).foregroundStyle(.secondary)
+                if let seconds = alert.remainingSeconds, seconds > 0, alert.pauseOutcome == nil {
+                    ProgressView(value: Double(1800 - seconds), total: 1800)
+                        .tint(Self.warning)
+                    Text(String(format: "30분까지 %02d:%02d · 5분 간격, 최대 6회", seconds / 60, seconds % 60))
+                        .font(.footnote.monospacedDigit())
+                }
+                if let notice = alert.notice {
+                    Text(notice).font(.footnote).foregroundStyle(Self.warning)
+                } else if alert.pauseBlockers?.contains("control_unverified") == true {
+                    Text("자동 일시정지 꺼짐 · P1S 제어 확인 필요").font(.footnote)
+                }
+                if alert.example == "pending" {
+                    ReviewPhoto(monitor: monitor, address: address, incident: alert.id).id(alert.id)
                 }
                 if alert.reviewedNormal != nil {
                     Button("정상으로 표시") { reviewCandidate = alert }
@@ -672,6 +687,37 @@ private struct MonitorScreen: View {
         precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         guard let date = precise.date(from: value) ?? ISO8601DateFormatter().date(from: value) else { return nil }
         return date.formatted(date: .numeric, time: .standard)
+    }
+}
+
+private struct ReviewPhoto: View {
+    let monitor: PrinterMonitor
+    let address: String
+    let incident: String
+    @State private var photo: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let photo {
+                Image(uiImage: photo).resizable().scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .accessibilityLabel("경고를 확정한 사진")
+                Text("경고 판독 사진 · 정상 확인 시 다음 판독의 비교 예시로 사용합니다.")
+            } else if failed {
+                Text("경고 사진을 불러오지 못했습니다. 현재 영상을 확인하세요.")
+            } else {
+                ProgressView("경고 사진 불러오는 중")
+            }
+        }
+        .font(.footnote)
+        .task(id: incident) {
+            guard let endpoint = MonitorEndpoint(address) else { return }
+            do {
+                let image = try await monitor.reviewPhoto(incident, endpoint: endpoint)
+                if !Task.isCancelled { photo = image }
+            } catch { failed = true }
+        }
     }
 }
 

@@ -23,8 +23,8 @@ Rules (HARNESS Decide/Report, FR-04, FR-07):
 * The alert stays visible while the same job keeps delivering eligible samples,
   is hidden while no eligible sample exists, and is forgotten when the job changes.
 * User review closes the current incident and resets the streak for a new one.
-* Nothing is sent to the printer: no pause, no command, no setting. JPEG bytes stay
-  in memory for one inference and are never stored or copied into snapshots or alerts.
+* Nothing is sent to the printer: no pause, no command, no setting. A separate opt-in evidence callback
+  can retain the confirming sample locally. Snapshots and alert metadata never include bytes.
 * After ``stop()`` returns, ``record_alert`` is never called again.
 
 Displayed texts are fixed. The model's own observation sentence is shown as
@@ -109,11 +109,13 @@ class AutoVision:
     """One read-only Vision worker. ``observe`` and ``record_alert`` come from the parent."""
 
     def __init__(self, observe, record_alert, *, analyze=analyze_frame, interval=10.0, window=DEFAULT_WINDOW,
-                 monotonic=None, clock=None):
+                 monotonic=None, clock=None, record_evidence=None):
         if not interval > 0 or not window > 0:
             raise ValueError("interval and window must be positive")
         self._observe = observe
         self._record_alert = record_alert
+        self._record_evidence = record_evidence
+        self._review_generation = 0
         self._analyze = analyze
         self.interval = float(interval)
         self.window = float(window)
@@ -212,6 +214,7 @@ class AutoVision:
         """Allow a new incident only after collecting a new pair of frames."""
         with self._lock:
             if self._job_key == job_key:
+                self._review_generation += 1
                 self._reviewed_incident = incident_id
                 self._alert = None
                 self._alert_visible = False
@@ -268,6 +271,7 @@ class AutoVision:
             self._last_inference = now
             self._state = "analyzing"
             job_key = sample.job_key
+            generation = self._review_generation
 
         try:
             result = self._analyze(sample.jpeg)
@@ -280,7 +284,7 @@ class AutoVision:
             failure = "model_failed" if model_error else "invalid_result"
         frame_id, received_text, segment = sample.frame_id, sample.received_at, sample.segment
         received = timestamp(received_text)
-        del sample, result  # drop the JPEG reference as soon as the inference is done
+        del result
 
         # The print, camera and job may have changed while the model ran. The camera may
         # also have advanced to a newer frame, which is fine: only the job and channels must hold.
@@ -289,6 +293,9 @@ class AutoVision:
             if self._stop.is_set():
                 return True
             self._counts["analyzed"] += 1
+            if generation != self._review_generation:
+                self._counts["discarded_after_change"] += 1
+                return True
             if current is None:
                 self._counts["discarded_after_change"] += 1
                 self._no_sample("unavailable" if error else "waiting", error)
@@ -333,7 +340,11 @@ class AutoVision:
             if self._stop.is_set() or self._closed:
                 return True
             try:
-                saved = self._record_alert(job_key, dict(alert, frame_ids=list(alert["frame_ids"])))
+                metadata = dict(alert, frame_ids=list(alert["frame_ids"]))
+                if self._record_evidence:
+                    saved = self._record_evidence(job_key, metadata, sample)
+                else:
+                    saved = self._record_alert(job_key, metadata)
                 if isinstance(saved, dict):
                     alert = saved
                 recorded = saved is not False

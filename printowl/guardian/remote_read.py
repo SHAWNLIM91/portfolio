@@ -34,7 +34,7 @@ _NTFY_STATUS_PATH = "/api/v1/ntfy/status"
 _NTFY_TEST_PATH = "/api/v1/ntfy/test"
 _NTFY_SETUP_PATH = "/setup/ntfy"
 _PAUSE_BLOCKERS = ("not_printing", "reviewed_normal", "awaiting_deadline", "insufficient_sends", "pause_disabled",
-                   "control_unverified")
+                   "control_unverified", "job_interrupted", "already_decided")
 _REMOTE_CAPABILITIES = ("job_months", "spool_registration", "part_maintenance", "active_filament",
                         "vision_review", "native_push")
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -247,6 +247,15 @@ def _project_snapshot(envelope):
             count = alert.get(key)
             if type(count) is int and 0 <= count <= 6:
                 alert_view[key] = count
+        seconds = alert.get("remaining_seconds")
+        if type(seconds) is int and 0 <= seconds <= 1800:
+            alert_view["remaining_seconds"] = seconds
+        if alert.get("example") in ("pending", "normal"):
+            alert_view["example"] = alert["example"]
+        if alert.get("pause_outcome") in ("blocked", "accepted", "failed", "unknown", "paused_observed"):
+            alert_view["pause_outcome"] = alert["pause_outcome"]
+        if _text(alert.get("notice"), 200):
+            alert_view["notice"] = alert["notice"]
         blockers = alert.get("pause_blockers")
         if isinstance(blockers, (tuple, list)):
             alert_view["pause_blockers"] = [code for code in _PAUSE_BLOCKERS if code in blockers]
@@ -347,7 +356,7 @@ def _project_maintenance_record(value):
 
 def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, views=None, register_spool=None,
                        mark_vision_normal=None, native_push=None, ntfy_push=None, save_hours=None,
-                       register_maintenance=None, update_maintenance=None, fleet=None):
+                       register_maintenance=None, update_maintenance=None, fleet=None, evidence=None):
     """Bind to localhost. Serve authenticates the viewer and replaces identity headers."""
     if (not isinstance(owner, str) or not 1 <= len(owner) <= 254
             or not owner.isascii() or not owner.isprintable() or " " in owner or "," in owner):
@@ -363,6 +372,8 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
     capabilities = _REMOTE_CAPABILITIES + (("maintenance_hours",) if save_hours is not None else ())
     if register_maintenance is not None and update_maintenance is not None:
         capabilities += ("maintenance_edit",)
+    if evidence:
+        capabilities += ("vision_feedback",)
     if fleet:
         capabilities += ("multi_printer",)
     if native_push is not None:
@@ -439,6 +450,20 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 return
             raw_path = self._route()
             if raw_path is None:
+                return
+            match = re.fullmatch(r"/api/v1/vision/evidence/(vision-loose-[a-f0-9]{24})\.jpg", raw_path)
+            if match and evidence:
+                try:
+                    read = self.target.vision_evidence if self.target else evidence
+                    jpeg = read(match.group(1))
+                except Exception:
+                    self._reply(503)
+                    return
+                if (isinstance(jpeg, bytes) and 4 < len(jpeg) <= MAX_JPEG_BYTES
+                        and jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")):
+                    self._reply(200, jpeg, "image/jpeg")
+                else:
+                    self._reply(404)
                 return
             if raw_path == "/api/v1/printers" and fleet:
                 self._send_json(fleet.directory)

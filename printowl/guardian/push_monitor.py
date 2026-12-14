@@ -25,9 +25,16 @@ def send_current(service, snapshot, stopping):
 
 def watch_push(service, snapshot, stopping, *, fleet=None):
     while not stopping.wait(5):
-        sources = (app.remote_snapshot for app in fleet.members()) if fleet else (snapshot,)
-        for read in sources:
+        for app in (fleet.members() if fleet else (None,)):
+            if stopping.is_set():
+                return
+            if app is not None and app.link:
+                try:
+                    app.check_vision_pause()
+                except Exception:
+                    pass  # Fail closed. A failed check must not prevent an alert.
             try:
-                send_current(service, read, stopping)
+                if service is not None:
+                    send_current(service, app.remote_snapshot if app else snapshot, stopping)
             except Exception:  # A single unavailable printer must not starve the others.
                 continue
