@@ -56,6 +56,39 @@ function Stop-PrintowlServer {
     throw 'The printowl task or an existing listener did not stop.'
 }
 
+function Initialize-PrintowlVideos([string] $Candidate) {
+    $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+    $local = [Environment]::GetFolderPath('LocalApplicationData')
+    $profile = [Environment]::GetFolderPath('UserProfile')
+    $cloud = $desktop -notlike "$profile\*" -or $desktop -match '(?i)OneDrive|Dropbox|iCloud|Google Drive'
+    if (!$cloud) {
+        $cloud = [bool]((Get-Item -LiteralPath $desktop).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    }
+    # No writes to a synchronised desktop. Use a local directory in that case.
+    $parent = if ($cloud) { $local } else { $desktop }
+    $path = Join-Path $parent 'Printowl Videos'
+    $old = Join-Path $app 'recording-path.txt'
+    if (Test-Path -LiteralPath $path) {
+        if (!(Test-Path -LiteralPath $old -PathType Leaf) -or [IO.File]::ReadAllText($old) -ne $path) {
+            $path += ' ' + [Guid]::NewGuid().ToString('N').Substring(0,8)
+        }
+    }
+    if (!(Test-Path -LiteralPath $path)) {
+        # Only the new user video folder. Never change an existing directory's ACL.
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true,$false)
+        $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        foreach ($sid in @($identity.User, [Security.Principal.SecurityIdentifier]::new('S-1-5-19'))) {
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, 'Modify', $inherit, 'None', 'Allow'))
+        }
+        [IO.Directory]::CreateDirectory($path, $acl) | Out-Null
+    }
+    Assert-RegularPath $path 'Container'
+    [IO.File]::WriteAllText((Join-Path $Candidate 'recording-path.txt'), $path, [Text.UTF8Encoding]::new($false))
+    Write-Host "Local Printowl Videos: $path"
+}
+
 function Start-PrintowlServer([string] $ExpectedRelease = '') {
     if ((Get-PrintowlTask).State -ne 'Running') {
         Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
@@ -108,7 +141,7 @@ function Expand-AllowedArchive([string] $Archive, [string] $Destination, [string
 
 function Expand-VerifiedWheel([string] $Wheel, [string] $Destination, [string] $Version) {
     $prefix = [regex]::Escape("printowl-$Version.dist-info")
-    $allowed = '^(?:print_guardian\.py|guardian/[A-Za-z0-9_]+\.py|guardian/fixtures/(?:mock/[A-Za-z0-9_.-]+\.json|replay/microsd-sample\.json|ui/pictogram\.svg)|' +
+    $allowed = '^(?:print_guardian\.py|guardian/[A-Za-z0-9_]+\.py|guardian/pwa/[a-z0-9-]+\.(?:css|html|js|png|webmanifest)|guardian/fixtures/(?:mock/[A-Za-z0-9_.-]+\.json|replay/microsd-sample\.json|ui/pictogram\.svg)|' +
         $prefix + '/(?:METADATA|WHEEL|entry_points\.txt|top_level\.txt|RECORD))$'
     Expand-AllowedArchive $Wheel $Destination $allowed 200 4194304 8388608
 }
@@ -126,7 +159,9 @@ function Expand-VerifiedPush([string] $Source, [string] $Destination, [string] $
     $allowed = '\A(?:typing_extensions\.py|_cffi_backend\.cp314-win_amd64\.pyd|cryptography/hazmat/bindings/_rust\.pyd|' +
         $modules + '/(?:' + $segment + '/)*' + $segment + '\.(?:py|pyi|typed|pem|h|cfg|md|txt)|' +
         $modules + '-[0-9.]+\.dist-info/(?:INSTALLER|METADATA|RECORD|REQUESTED|WHEEL|entry_points\.txt|top_level\.txt|(?:licenses/)?LICENSE(?:\.[A-Za-z]+)?|sboms/' + $segment + '\.json))\z'
-    Expand-AllowedArchive $archive $Destination $allowed 650 16777216 25165824
+    $ble = '\A(?:winrt/_winrt\.cp314-win_amd64\.pyd|(?:bleak|winrt)/(?:' + $segment + '/)*' + $segment +
+        '\.(?:py|pyi|typed|pywinrt)|(?:bleak|winrt_[a-z_]+)-[0-9.!]+\.dist-info/(?:METADATA|WHEEL|licenses/LICENSE(?:\.txt)?))\z'
+    Expand-AllowedArchive $archive $Destination ($allowed + '|' + $ble) 1200 16777216 33554432
     [IO.File]::WriteAllText((Join-Path $Destination $pushDigestName), $Digest, [Text.Encoding]::ASCII)
 }
 
@@ -206,6 +241,16 @@ try {
         }
         $candidate = Join-Path $stage 'candidate-app'
         Expand-VerifiedWheel $wheel $candidate $version
+        if ($manifest.PSObject.Properties.Name -contains 'vision_sha256') {
+            $vision = Join-Path $PSScriptRoot 'vision.zip'
+            Assert-RegularPath $vision 'Leaf'
+            $digest = [string]$manifest.vision_sha256
+            if ($digest -notmatch '\A[0-9A-Fa-f]{64}\z' -or (Get-FileHash -LiteralPath $vision -Algorithm SHA256).Hash -ne $digest) {
+                throw 'Vision package verification failed.'
+            }
+            $allowedVision = '\A(?:obico\.onnx|(?:cv2|numpy|numpy\.libs|(?:numpy|opencv_python_headless)-[0-9.]+\.dist-info)/(?:[A-Za-z0-9_][-A-Za-z0-9_.]*/)*[A-Za-z0-9_][-A-Za-z0-9_.]*)\z'
+            Expand-AllowedArchive $vision $candidate $allowedVision 3000 230686720 524288000
+        }
         $probeMode = 'core'
         if ($pushSource) {
             Expand-VerifiedPush $pushSource $candidate $pushDigest
@@ -220,11 +265,22 @@ old_app = Path(sys.argv[3]).resolve()
 sys.path[:] = [str(candidate)] + [entry for entry in sys.path if Path(entry).resolve() != old_app]
 from guardian import __version__
 from guardian.server import serve
+from guardian.web_app import asset
 from guardian.store import Store
 if __version__ != sys.argv[2] or not Path(sys.modules['guardian'].__file__).is_relative_to(candidate):
     raise SystemExit('The staged printowl release did not match.')
 Store(':memory:').close()
+if (candidate / 'obico.onnx').exists():
+    from guardian.fast_vision import Detector
+    detector = Detector(candidate / 'obico.onnx')
+    if not 0 <= detector.score(detector.np.zeros((416, 416, 3), dtype='uint8')) <= 1:
+        raise SystemExit('Vision preflight failed.')
+    print('OpenCV and Obico CPU model OK')
+asset('/app/sw.js')  # Reads and validates the presence of every home-screen asset.
 if sys.argv[4] == 'push':
+    if (candidate / 'bleak').is_dir():
+        from bleak import BleakScanner
+        from winrt.windows.devices.bluetooth.advertisement import BluetoothLEAdvertisementWatcher
     import sysconfig
     if sys.version_info[:2] != (3, 14) or sysconfig.get_platform() != 'win-amd64':
         raise SystemExit('The staged push libraries require Windows CPython 3.14 x64.')
@@ -249,6 +305,9 @@ if sys.argv[4] == 'push':
         if ($LASTEXITCODE -ne 0) { throw 'The staged app failed the existing Python runtime check.' }
 
         if ((Get-PrintowlTask).State -eq 'Running') { [IO.File]::WriteAllText($restartOld, '') }
+        if (Test-Path -LiteralPath (Join-Path $candidate 'guardian\recording.py')) {
+            Initialize-PrintowlVideos $candidate
+        }
         Stop-PrintowlServer
         [IO.Directory]::Move($app, $previous)
         [IO.Directory]::Move($candidate, $app)
@@ -257,7 +316,7 @@ if sys.argv[4] == 'push':
             [Guid]::NewGuid().ToString('N').Substring(0, 8))
         [IO.Directory]::Move($previous, $backup)
         Write-Host "printowl $version is running. Previous app files: $backup"
-        Write-Host 'Use the same private address in the iPhone app.'
+        Write-Host 'Open your private printowl address with /app/ in Safari and choose Add to Home Screen.'
     } catch {
         $updateError = $_.Exception.Message
         try {

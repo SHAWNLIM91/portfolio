@@ -159,7 +159,7 @@ def _alert_content(state, status, vision, fresh):
     if auto.get("state") == "unavailable":
         return "자동 Vision 판독 지연", auto.get("error") or "다음 프레임을 기다립니다.", "warn"
     if auto.get("suspect_streak") == 1:
-        return "풀린 필라멘트 단일 의심", "로컬 모델이 첫 의심 프레임을 판독했습니다. 다음 프레임을 확인합니다.", "warn"
+        return {"bed_lift": "들뜸 단일 의심", "displaced": "이탈 단일 의심"}.get(auto.get("finding"), "풀린 필라멘트 단일 의심"), "로컬 모델이 첫 의심 프레임을 판독했습니다. 다음 프레임을 확인합니다.", "warn"
     if auto.get("state") in {"analyzing", "monitoring"}:
         observation = auto.get("observation")
         detail = "최근 모델 소견 · " + observation if observation else "로컬 모델이 새 카메라 프레임을 확인합니다."

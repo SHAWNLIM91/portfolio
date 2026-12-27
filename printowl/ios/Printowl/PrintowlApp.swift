@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UIKit
 import UserNotifications
 
@@ -220,6 +221,13 @@ private struct MonitorScreen: View {
     @AppStorage("ForegroundNotifications") private var notifications = false
     @AppStorage("LastNotifiedIncident") private var lastNotifiedIncident = ""
     @AppStorage("SelectedSection") private var section = PrintowlSection.print
+    @State private var failureChoice: PhotosPickerItem?
+    @State private var showCases = false
+    @State private var casePage = 0
+    @State private var cases: PrinterMonitor.FailurePage?
+    @State private var caseError = false
+    @State private var failureMessage = ""
+    @State private var savingFailure = false
     @State private var reviewCandidate: VisionAlert?
     @State private var reviewing = false
     @State private var reviewMessage: String?
@@ -506,6 +514,79 @@ private struct MonitorScreen: View {
         }
     }
 
+    @MainActor
+    private func registerFailure(_ image: UIImage?, choice: PhotosPickerItem? = nil) async {
+        guard !savingFailure, let endpoint = MonitorEndpoint(address) else { return }
+        savingFailure = true
+        failureMessage = "저장 중…"
+        defer { savingFailure = false; failureChoice = nil }
+        do {
+            var source = image
+            if let choice, let bytes = try await choice.loadTransferable(type: Data.self) {
+                source = UIImage(data: bytes)
+            }
+            guard let source, endpoint.address == MonitorEndpoint(address)?.address, !Task.isCancelled else {
+                throw MonitorError.invalidResponse
+            }
+            failureMessage = try await monitor.saveFailure(source, endpoint: endpoint)
+        } catch MonitorError.httpStatus(let status) where [404, 405].contains(status) {
+            failureMessage = "집 서버 업데이트 후 다시 시도하세요."
+        } catch {
+            failureMessage = "등록하지 못했습니다. 사진과 서버 연결을 확인하세요."
+        }
+    }
+
+    private var caseLibrary: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    if let cases {
+                        if cases.count == 0 {
+                            Text("아직 등록한 실패사례가 없습니다.")
+                        } else {
+                            Text("총 \(cases.count)장 · 최신순").foregroundStyle(.secondary)
+                            ForEach(cases.items.indices, id: \.self) { index in
+                                let item = cases.items[index]
+                                VStack(alignment: .leading) {
+                                    if let photo = UIImage(data: item.photo) {
+                                        Image(uiImage: photo).resizable().scaledToFit()
+                                            .clipShape(.rect(cornerRadius: 12))
+                                    }
+                                    if let date = ISO8601DateFormatter().date(from: item.saved) {
+                                        Text(date.formatted(date: .abbreviated, time: .standard)).font(.caption)
+                                    }
+                                }
+                            }
+                            HStack {
+                                Button("이전") { casePage -= 1 }.disabled(casePage == 0)
+                                Spacer()
+                                Text("\(casePage + 1) / \((cases.count + 3) / 4)")
+                                Spacer()
+                                Button("다음") { casePage += 1 }.disabled((casePage + 1) * 4 >= cases.count)
+                            }
+                        }
+                    } else if caseError {
+                        Text("목록을 불러오지 못했습니다. 서버 연결과 버전을 확인하세요.")
+                    } else { ProgressView() }
+                }.padding()
+            }
+            .id(casePage)
+            .navigationTitle("실패사례 목록")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("닫기") { showCases = false } }
+            .task(id: casePage) {
+                cases = nil
+                caseError = false
+                do {
+                    guard let endpoint = MonitorEndpoint(address) else { throw MonitorError.invalidResponse }
+                    let result = try await monitor.failurePage(casePage, endpoint: endpoint)
+                    guard !Task.isCancelled, endpoint.address == MonitorEndpoint(address)?.address else { return }
+                    cases = result
+                } catch { if !Task.isCancelled { caseError = true } }
+            }
+        }
+    }
+
     private var cameraCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center) {
@@ -531,6 +612,24 @@ private struct MonitorScreen: View {
                     }
                 }
                 .clipShape(.rect(cornerRadius: 12))
+            DisclosureGroup("실패사례 등록하기") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("선택한 사진을 이 프린터의 실패 사례로 집 서버에 저장합니다. 최근 300장까지 보관합니다.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("현재 화면 등록") {
+                        let photo = monitor.image
+                        Task { await registerFailure(photo) }
+                    }.disabled(monitor.image == nil || monitor.frameLoadingFailed)
+                    PhotosPicker(selection: $failureChoice, matching: .images) { Text("사진 선택 후 등록") }
+                        .onChange(of: failureChoice) { _, next in
+                            if let next { Task { await registerFailure(nil, choice: next) } }
+                        }
+                }.disabled(savingFailure).padding(.top, 6)
+            }
+            Button { casePage = 0; cases = nil; showCases = true } label: {
+                Label("실패사례 목록", systemImage: "photo.stack")
+            }.sheet(isPresented: $showCases, onDismiss: { cases = nil }) { caseLibrary }
+            if !failureMessage.isEmpty { Text(failureMessage).font(.footnote) }
             if let time = displayTime(monitor.frameReceivedAt ?? snapshot?.camera.receivedAt) {
                 Text("카메라 프레임 수신 \(time)")
                     .font(.footnote)
@@ -549,7 +648,11 @@ private struct MonitorScreen: View {
                  ? (monitor.response?.vision.stateLabel ?? "자동 감시 상태 확인 중") : "자동 감시 상태 확인 불가")
                 .foregroundStyle(Self.secondaryText)
                 .font(.subheadline)
-            Text("비전이 엉킴을 놓칠 수 있습니다. 카메라로도 확인하세요.")
+            if monitor.connection == .connected, let status = monitor.response?.vision.recording {
+                Label(status, systemImage: "video").font(.footnote)
+                    .foregroundStyle(status == "녹화 중" ? Color.mint : Color.orange)
+            }
+            Text("엉킴·들뜸·이탈은 카메라로도 확인하세요.")
                 .foregroundStyle(Self.secondaryText).font(.caption)
         }
         .monitorCard()
@@ -1667,6 +1770,94 @@ private func supplyChannel(_ key: String) -> String {
     return pair.count == 2 ? "AMS \(pair[0]) · 슬롯 \(pair[1])" : "위치 미지정"
 }
 
+private struct DryboxCard: View {
+    let sensor: SupplySnapshot.Box?
+    let data: SupplySnapshot
+    let monitor: PrinterMonitor
+    let endpoint: MonitorEndpoint
+    let refresh: () -> Void
+    @State private var address = ""
+    @State private var ceiling = 40
+    @State private var problem = false
+    @State private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let box = sensor {
+                Text(box.name).font(.headline)
+                Text(box.status).foregroundStyle(box.status == "정상" ? Color.mint : Color.orange)
+                if let last = box.history.last {
+                    HStack {
+                        Text("\(last.temp, specifier: "%.1f") °C").foregroundStyle(.orange)
+                        Spacer()
+                        Text("\(last.rh, specifier: "%.1f") %").foregroundStyle(.mint)
+                    }.font(.title2.bold()).monospacedDigit()
+                    Text("수신 \(box.received ?? "—") KST" + (box.expected.map { " · 다음 예상 " + $0 } ?? ""))
+                        .font(.caption)
+                    if let signal = last.rssi { Text("신호 \(signal) dBm").font(.caption) }
+                    ForEach(["온도 °C", "습도 %"], id: \.self) { key in
+                        let isRH = key == "습도 %"
+                        let values = box.history.map { isRH ? $0.rh : $0.temp }
+                        let low = values.min() ?? 0
+                        let high = values.max() ?? 0
+                        Text("\(key)  \(low, specifier: "%.1f") – \(high, specifier: "%.1f")").font(.caption)
+                        Canvas { ctx, size in
+                            let start = box.history.first?.received ?? 0
+                            let span = Double(max(1, last.received - start))
+                            var line = Path()
+                            let ink: GraphicsContext.Shading = .color(isRH ? .mint : .orange)
+                            for (i, sample) in box.history.enumerated() {
+                                let x = 4 + (size.width - 8) * Double(sample.received - start) / span
+                                let y = 4 + (size.height - 8) * (high - values[i]) / max(1, high - low)
+                                let point = CGPoint(x: x, y: y)
+                                if i == 0 || sample.received - box.history[i-1].received >= 4500 {
+                                    line.move(to: point)
+                                } else { line.addLine(to: point) }
+                                ctx.fill(Path(ellipseIn: CGRect(x: x-3, y: y-3, width: 6, height: 6)), with: ink)
+                            }
+                            ctx.stroke(line, with: ink, lineWidth: 2)
+                        }.frame(height: 44)
+                    }
+                    DisclosureGroup("최근 \(box.history.count)회 측정 기록") {
+                        ForEach(box.history, id: \.received) { sample in
+                            Text("\(Date(timeIntervalSince1970: Double(sample.received)).formatted())  \(sample.temp, specifier: "%.2f") °C  \(sample.rh, specifier: "%.2f")%").font(.caption)
+                        }
+                    }
+                }
+                let labels = data.spools.filter { $0.box == box.id }.map(\.label)
+                Text("보관 스풀 · " + (labels.isEmpty ? "미지정" : labels.joined(separator: ", "))).font(.footnote)
+            }
+            DisclosureGroup(sensor == nil ? "보관함 센서 등록" : "습도 경고 기준 \(sensor?.ceiling ?? 40)%") {
+                if let sensor { Text(sensor.address).font(.caption) }
+                else {
+                    TextField("BLE 주소 AA:BB:CC:DD:EE:FF", text: $address)
+                        .textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                }
+                Stepper("\(ceiling)% 초과 시 경고", value: $ceiling, in: 1...100)
+                if problem { Text("주소와 연결 상태를 확인하고 새로고침하세요.").foregroundStyle(.orange) }
+                Button("저장") { Task { await save() } }.disabled(busy)
+            }
+        }
+        .padding().background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+        .onAppear { ceiling = sensor?.ceiling ?? 40 }
+    }
+
+    @MainActor private func save() async {
+        struct Change: Encodable {
+            let op = "drybox"
+            let address: String
+            let ceiling, revision: Int
+        }
+        busy = true
+        defer { busy = false }
+        do {
+            let mac = sensor?.address ?? address.trimmingCharacters(in: .whitespacesAndNewlines)
+            try await monitor.saveSupply(Change(address: mac, ceiling: ceiling, revision: data.revision), endpoint: endpoint)
+            refresh()
+        } catch { problem = true }
+    }
+}
+
 private struct SupplyPanel: View {
     let monitor: PrinterMonitor
     let section: PrintowlSection
@@ -1679,7 +1870,7 @@ private struct SupplyPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(section == .materials ? "작업별 사용량" : "부품별 정비 알림").font(.headline)
+                Text(section == .materials ? "보관함 및 사용량" : "부품별 정비 알림").font(.headline)
                 Spacer()
                 Button(action: refresh) { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("새로고침")
@@ -1688,6 +1879,15 @@ private struct SupplyPanel: View {
                 Text(problem).font(.footnote).foregroundStyle(.orange)
             } else if let data, let endpoint = MonitorEndpoint(address) {
                 if section == .materials {
+                    if let boxes = data.boxes {
+                        ForEach(boxes) { box in
+                            DryboxCard(sensor: box, data: data, monitor: monitor, endpoint: endpoint, refresh: refresh)
+                        }
+                        if boxes.count < 8 {
+                            DryboxCard(sensor: nil, data: data, monitor: monitor, endpoint: endpoint, refresh: refresh)
+                        }
+                    } else { Text("BLE 보관함은 Windows 서버 0.4.1부터 지원합니다.").font(.footnote) }
+                    Text("작업별 사용량").font(.headline)
                     Text("예상량을 저장하면 완료 시 한 번 차감합니다. 완료 후 저장하면 즉시 차감합니다. 공급이 바뀐 작업은 보류합니다.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if data.runs.isEmpty { Text("새 출력이 감지되면 여기에 표시됩니다.").font(.footnote) }
@@ -1721,6 +1921,13 @@ private struct SupplyPanel: View {
                 try Task.checkCancellation()
                 data = result
                 problem = nil
+                while section == .materials, result.boxes != nil {
+                    try await Task.sleep(for: .seconds(30))
+                    let latest = try await monitor.supplies(section, endpoint: endpoint)
+                    try Task.checkCancellation()
+                    // Keep the editor's revision until an explicit refresh.
+                    if latest.revision == result.revision { data?.boxes = latest.boxes }
+                }
             } catch MonitorError.httpStatus(404) {
                 problem = "이 기능은 집 서버 printowl 0.3.0부터 사용할 수 있습니다."
             } catch {
@@ -1744,6 +1951,7 @@ private struct SupplyForm: View {
     @State private var spool = 0
     @State private var amount = ""
     @State private var basis = "슬라이서 예상"
+    @State private var sensorID = 0
     @State private var channel = ""
     @State private var opened = ""
     @State private var dried = ""
@@ -1821,6 +2029,7 @@ private struct SupplyForm: View {
                 basis = r.basis ?? "슬라이서 예상"
             case .spool(let s):
                 channel = s.channel
+                sensorID = s.box ?? 0
                 opened = s.opened
                 dried = s.dried
                 storage = s.storage
@@ -1845,6 +2054,12 @@ private struct SupplyForm: View {
         }
         field("개봉일 (YYYY-MM-DD)", $opened, .numbersAndPunctuation)
         field("마지막 건조일 (YYYY-MM-DD)", $dried, .numbersAndPunctuation)
+        if let boxes = data.boxes, !boxes.isEmpty {
+            Picker("보관함 센서", selection: $sensorID) {
+                Text("미지정").tag(0)
+                ForEach(boxes) { Text($0.name).tag($0.id) }
+            }
+        }
         field("보관 방식", $storage, .default)
         field("오늘 측정한 보관함 습도 (%)", $humidity, .decimalPad)
         field("잔량 보정 (g) · 선택", $correction, .decimalPad)
@@ -1891,10 +2106,11 @@ private struct SupplyForm: View {
                 struct Slot: Encodable {
                     let op = "slot"
                     let id, revision: Int
+                    let box: Int?
                     let channel, opened, dried, storage: String
                     let rh, remaining: Double?
                 }
-                try await monitor.saveSupply(Slot(id: s.id, revision: data.revision, channel: channel, opened: opened,
+                try await monitor.saveSupply(Slot(id: s.id, revision: data.revision, box: data.boxes == nil ? nil : sensorID, channel: channel, opened: opened,
                     dried: dried, storage: storage, rh: number(humidity), remaining: number(correction)), endpoint: endpoint)
             case .rule(let r):
                 struct Service: Encodable {

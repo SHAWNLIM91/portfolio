@@ -75,6 +75,20 @@ class RemoteReadTests(unittest.TestCase):
         head, _, body = bytes(sock.response).partition(b"\r\n\r\n")
         return int(head.split(b" ")[1]), head.lower(), body
 
+    def test_failure_upload_scope(self):
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame,
+                               register_failure=lambda data: {"count": 1, "added": True})
+        self.handler = server.call_args.args[1]
+        body = b'{"photo":"' + b'a'*24000 + b'"}'
+        options = dict(method="POST", headers=[f"Content-Length: {len(body)}", "Content-Type: application/json",
+                                               f"Origin: https://{HOST}"], body=body)
+        path = "/api/v1/vision/failure"
+        self.assertEqual(self.request(path, **options)[0], 200)
+        self.assertEqual(self.request(path, owner=None, **options)[0], 403)
+        options["headers"].pop()
+        self.assertEqual(self.request(path, **options)[0], 403)
+
     def test_owner_supplies_api_and_conflict(self):
         store = Store()
         self.addCleanup(store.close)
@@ -517,6 +531,61 @@ class RemoteReadTests(unittest.TestCase):
                 self.assertEqual(self.request("/api/v1/print", method=method, owner=None)[0], 403)
         self.snapshot.assert_not_called()
         self.frame.assert_not_called()
+
+    def test_home_screen_shell_is_owner_only_and_has_no_dynamic_cache_entries(self):
+        from guardian.web_app import ROUTES
+
+        self.assertIn(b'href="/app/"', self.request("/")[2])
+        for path, media_type in ROUTES.items():
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path, owner=None)[0], 403)
+                status, headers, body = self.request(path)
+                self.assertEqual(status, 200)
+                self.assertIn(media_type.encode(), headers)
+                self.assertIn(b"worker-src 'self'", headers)
+                self.assertNotIn(SECRET.encode(), body)
+                self.assertTrue(body)
+        for path in ("/app/../server.py", "/app/app.js?extra", "/app/%2e%2e/data", "/app/secret"):
+            self.assertEqual(self.request(path)[0], 404)
+        manifest = json.loads(self.request("/app/manifest.webmanifest")[2])
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["start_url"], "/app/")
+        self.assertEqual(manifest["scope"], "/app/")
+        script = self.request("/app/sw.js")[2].decode()
+        cached = json.loads(script.split("const shell = ")[1].split(";")[0])
+        self.assertEqual(set(cached), set(ROUTES) - {"/app/sw.js"})
+        self.assertTrue(all(path.startswith("/app/") for path in cached))
+        self.snapshot.assert_not_called()
+        self.frame.assert_not_called()
+
+    def test_browser_push_requires_owner_and_origin_and_preserves_pause_evidence(self):
+        root = "/api/v1/webpush/"
+        self.assertFalse(json.loads(self.request(root + "status")[2])["configured"])
+        self.assertEqual(self.write(root + "register", {})[0], 405)
+        browser = Mock(public_key="sample")
+        browser.registration_status.return_value = (None, None, None)
+        channel = browser.for_printer.return_value
+        channel.sent_slots.return_value = (1, 2)
+        channel.delivered_slots.return_value = (1,)
+        with patch("guardian.remote_read.ThreadingHTTPServer") as server:
+            make_remote_server(owner=OWNER, hostname=HOST, snapshot=self.snapshot, frame=self.frame,
+                               port=0, web_push_service=browser)
+        (_, self.handler), _ = server.call_args
+        self.assertEqual(self.request(root + "status", owner=None)[0], 403)
+        self.assertTrue(json.loads(self.request(root + "status")[2])["configured"])
+        payload = {"registration_id": REQUEST_ID, "subscription": {}}
+        for kwargs in ({"owner": None}, {"origin": None}, {"origin": "https://other.example"}):
+            self.assertEqual(self.write(root + "register", payload, **kwargs)[0], 403)
+        browser.register.assert_not_called()
+        self.assertEqual(self.write(root + "register", payload)[0], 200)
+        browser.register.assert_called_once_with(REQUEST_ID, {})
+        self.envelope["vision"]["alert"].update(id=VISION_ID, sent_reminders=0, pause_ready=False, reviewed_normal=False)
+        alert = json.loads(self.request("/api/v1/print")[2])["vision"]["alert"]
+        self.assertEqual((alert["web_sent"], alert["web_received"]), (2, 1))
+        self.assertEqual(alert["sent_reminders"], 0)
+        self.assertFalse(alert["pause_ready"])
+        channel.has_subscriptions.side_effect = OSError()
+        self.assertEqual(self.request("/api/v1/print")[0], 200)
 
     def test_page_and_api_allow_same_origin_and_native_viewer(self):
         status, head, body = self.request("/")

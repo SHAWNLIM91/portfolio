@@ -390,6 +390,12 @@ class LiveLink:
         return not (self._thread and self._thread.is_alive())
 
     # ---- display ----------------------------------------------------------
+    def layer_started(self, active):
+        with self._lock:
+            layer = self.report_state.fields.get("layer_num")
+            return (active == (self.report_state.job_id, self._printing_since)
+                    and type(layer) is int and layer > 0)
+
     def active_print(self):
         """Return the current job and start of its fresh, uninterrupted printing reports."""
         now = self._now()

@@ -244,6 +244,7 @@ struct CameraSnapshot: Decodable {
 }
 
 struct VisionSnapshot: Decodable {
+    let recording: String?
     let state: String?
     let alert: VisionAlert?
 
@@ -707,7 +708,37 @@ final class PrinterMonitor: ObservableObject {
         guard try JSONDecoder().decode(Receipt.self, from: data).accepted else { throw MonitorError.invalidResponse }
     }
 
-    private func post<T: Encodable>(_ body: T, url: URL, origin: String, using alternative: URLSession? = nil) async throws -> Data {
+    struct FailurePage: Decodable {
+        struct Item: Decodable { let saved: String; let photo: Data }
+        let count: Int
+        let items: [Item]
+    }
+
+    func failurePage(_ page: Int, endpoint: MonitorEndpoint) async throws -> FailurePage {
+        let response = try await post(["page": page], url: endpoint.url(path: "/api/v1/vision/failure"),
+                                      origin: endpoint.address, limit: 2_800_000)
+        return try JSONDecoder().decode(FailurePage.self, from: response)
+    }
+
+    func saveFailure(_ photo: UIImage, endpoint: MonitorEndpoint) async throws -> String {
+        struct Upload: Encodable { let photo: Data }
+        struct Saved: Decodable { let count: Int; let added: Bool }
+        let ratio = min(1, 1024 / max(photo.size.width, photo.size.height))
+        let size = CGSize(width: photo.size.width * ratio, height: photo.size.height * ratio)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let data = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.84) { _ in
+            photo.draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard data.count <= 524288 else { throw MonitorError.invalidResponse }
+        let reply = try await post(Upload(photo: data), url: endpoint.url(path: "/api/v1/vision/failure"),
+                                   origin: endpoint.address)
+        let saved = try JSONDecoder().decode(Saved.self, from: reply)
+        return (saved.added ? "등록했습니다" : "이미 등록된 사진입니다") + " · 총 \(saved.count)장"
+    }
+
+    private func post<T: Encodable>(_ body: T, url: URL, origin: String, using alternative: URLSession? = nil, limit: Int = 2048) async throws -> Data {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         var request = URLRequest(url: try scoped(url))
@@ -719,7 +750,7 @@ final class PrinterMonitor: ObservableObject {
         let (data, result) = try await (alternative ?? session).data(for: request)
         guard let http = result as? HTTPURLResponse else { throw MonitorError.invalidResponse }
         guard http.statusCode == 200 else { throw MonitorError.httpStatus(http.statusCode) }
-        guard http.mimeType == "application/json", data.count <= 2048 else { throw MonitorError.invalidResponse }
+        guard http.mimeType == "application/json", data.count <= limit else { throw MonitorError.invalidResponse }
         return data
     }
 
@@ -833,8 +864,21 @@ final class PrinterMonitor: ObservableObject {
 }
 
 struct SupplySnapshot: Decodable {
+    struct Sample: Decodable {
+        let received: Int
+        let temp, rh: Double
+        let rssi: Int?
+    }
+    struct Box: Decodable, Identifiable {
+        let id, ceiling: Int
+        let name, address, status: String
+        let received, expected: String?
+        let history: [Sample]
+    }
+    var boxes: [Box]?
     struct Spool: Decodable, Identifiable {
         let id: Int
+        let box: Int?
         let label, channel, storage, opened, dried, verdict: String
         let remaining, rh: Double?
         let sampled, guide, url: String?

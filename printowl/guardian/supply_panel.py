@@ -4,6 +4,7 @@ import json
 
 STYLE = """
 #supply-panel { min-width:0; grid-column:1/-1; margin: 0 0 14px; }
+#supply-panel canvas {width:100%;max-width:560px;height:auto;}
 #supply-panel:empty { display:none; }
 #supply-panel .supply-box { padding:16px; border:1px solid #51515b; border-radius:14px; margin-top:10px; background:#303035; }
 #supply-panel h3 { font-size:1rem; margin:0 0 8px; }
@@ -125,6 +126,55 @@ function renderSupplies(root, data, tab, save) {
     }
     return;
   }
+  for(const sensor of data.boxes||[]) {
+    const latest=sensor.history.at(-1);
+    const b=box(sensor.name+' · '+sensor.status, sensor.address+' · 경고 기준 '+sensor.ceiling+'% 초과');
+    if(sensor.status!=='정상') b.querySelector('h3').className='supply-warn';
+    if(latest) {
+      add(b,'h2',latest.temp+' °C　'+latest.rh+' %');
+      add(b,'p','마지막 수신 '+sensor.received+' KST'+(sensor.expected?' · 다음 예상 '+sensor.expected:'')+
+        (latest.rssi==null?'':' · '+latest.rssi+' dBm'));
+      const chart=add(b,'canvas');
+      chart.width=640;chart.height=168;
+
+      const g=chart.getContext('2d');
+      const values=sensor.history;
+      const start=values[0].received;
+      const span=Math.max(1, latest.received-start);
+      for(const [key,color] of [['rh','#46dfc5'],['temp','#ffc36b']]) {
+        const series=values.map(v=>v[key]);
+        const low=Math.min(...series), high=Math.max(...series);
+        const base=key==='rh'?18:100;
+        g.fillStyle=g.strokeStyle=color;g.font='21px sans-serif';
+        g.fillText((key==='rh'?'습도 %':'온도 °C'),2,base+19);
+        g.fillText(low+'–'+high,2,base+46);
+        values.forEach((v,i)=>{
+          const x=181+450*(v.received-start)/span;
+          const y=base+48-48*(v[key]-low)/Math.max(1,high-low);
+          if(i&&v.received-values[i-1].received<4500){g.lineTo(x,y);g.stroke();}
+          g.beginPath();g.arc(x,y,4,0,2*Math.PI);g.fill();g.beginPath();g.moveTo(x,y);
+        });
+      }
+      const log=add(b,'details');
+      add(log,'summary','최근 '+values.length+'회 측정 기록 · 한국 시간');
+      for(const v of [...values].reverse()) add(log,'p',new Date(v.received*1000).toLocaleString('ko-KR',{timeZone:'Asia/Seoul'})+' · '+v.temp+' °C · '+v.rh+'%');
+    }
+    add(b,'p','보관 스풀 · '+(data.spools.filter(s=>s.box===sensor.id).map(s=>s.label).join(', ')||'미지정'));
+    const f=add(b,'form');
+    const limit=input(f,'습도 경고 기준 (%)','number',sensor.ceiling,1,100);
+    limit.step='1';
+    send(f,'기준 저장',()=>({op:'drybox',address:sensor.address,ceiling:Number(limit.value),revision:data.revision}));
+  }
+  if(data.boxes && data.boxes.length<8){
+    const b=add(root,'details',null,'supply-box');
+    add(b,'summary','+ 보관함 센서 등록');
+    const f=add(b,'form');
+    const mac=input(f,'BLE 주소','text');
+    mac.placeholder='AA:BB:CC:DD:EE:FF';
+    const limit=input(f,'습도 경고 기준 (%)','number',40,1,100);
+    limit.step='1';
+    send(f,'센서 등록',()=>({op:'drybox',address:mac.value.trim(),ceiling:Number(limit.value),revision:data.revision}));
+  }
   const runs=box('작업별 사용량','출력 중 슬라이서 예상량을 저장하면 완료 시 한 번 차감합니다. 완료 후 입력하면 즉시 차감합니다. 공급 변경 시 자동 차감은 보류됩니다.');
   if (!data.runs.length) add(runs,'p','업데이트 후 관측한 출력이 여기에 표시됩니다.');
   for(const r of data.runs) {
@@ -163,12 +213,13 @@ function renderSupplies(root, data, tab, save) {
     add(entry,'p',s.guide||'Bambu Lab PLA Basic, PETG HF, ASA는 제품명과 재질을 정확히 입력하세요.');
     const f=add(entry,'form');
     const slot=select(f,'공급 위치',slots,s.channel);
+    const sensor=data.boxes?select(f,'보관함 센서',[['0','미지정'],...data.boxes.map(d=>[d.id,d.name])],s.box):null;
     const opened=input(f,'개봉일','date',s.opened);
     const dried=input(f,'마지막 건조일','date',s.dried);
     const storage=input(f,'보관 방식','text',s.storage);
     const rh=input(f,'오늘 측정한 보관함 습도 (%)','number','',0,100);
     const left=input(f,'잔량 보정 (g) · 선택','number');
-    send(f,'스풀 정보 저장',()=>({op:'slot',id:s.id,revision:data.revision,channel:slot.value,
+    send(f,'스풀 정보 저장',()=>({op:'slot',id:s.id,revision:data.revision,channel:slot.value,...(sensor?{box:Number(sensor.value)}:{}),
       opened:opened.value,dried:dried.value,storage:storage.value,...(rh.value?{rh:Number(rh.value)}:{}),
       ...(left.value?{remaining:Number(left.value)}:{})}));
   }

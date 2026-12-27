@@ -276,7 +276,7 @@ def product_rule(spool):
             "guide": f"밀봉·건조제 · 20% RH 미만 · 열풍 건조기 {temp} °C 8시간 · 건조 {'필수' if required else '선택'}"}
 
 
-def configure(store, spool_id, revision, channel, opened, dried, storage, humidity, remaining):
+def configure(store, spool_id, revision, channel, opened, dried, storage, humidity, remaining, box=None):
     positive(spool_id)
     positive(revision)
     if not isinstance(channel, str) or channel and channel not in CHANNELS:
@@ -313,6 +313,12 @@ def configure(store, spool_id, revision, channel, opened, dried, storage, humidi
         db.execute("DELETE FROM spool_slots WHERE spool_id=?", (spool_id,))
         if channel:
             db.execute("INSERT INTO spool_slots VALUES (?,?)", (channel, spool_id))
+        if box is not None:
+            if type(box) is not int or (box and not store._one("SELECT id FROM dryboxes WHERE id=?", (box,))):
+                raise ValueError("unknown drybox")
+            db.execute("DELETE FROM drybox_spools WHERE spool=?", (spool_id,))
+            if box:
+                db.execute("INSERT INTO drybox_spools VALUES (?,?)", (spool_id, box))
         if humidity is not None:
             db.execute("INSERT OR REPLACE INTO spool_humidity VALUES (?,?,?)", (spool_id, humidity, on.isoformat()))
         db.execute("UPDATE spools SET opened_on=?,last_dried_on=?,storage=?,updated_at=? WHERE id=?",

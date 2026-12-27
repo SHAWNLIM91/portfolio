@@ -101,6 +101,12 @@ Invoke-RestMethod 'http://127.0.0.1:8765/api/camera' |
 <a id="clients"></a>
 ## 4. Mac과 iPhone 연결
 
+**홈 화면 웹앱 · 서버 0.4.0**　기존 Windows 서버는 아래 [업데이트](#update)를 적용합니다. 같은 소유자의 Tailscale을 켜고 iPhone Safari에서 기존 HTTPS 주소 끝에 `/app/`을 붙여 엽니다. **공유 → 홈 화면에 추가 → 웹 앱으로 열기 → 추가**를 선택합니다. Android에서는 Chrome의 앱 설치 메뉴를 이용합니다. 서버에 저장한 작업·정비·스풀 기록은 그대로 열립니다. 기기 선택과 알림 권한은 웹앱에서 지정합니다.
+
+**웹 푸시**　홈 화면 아이콘으로 열고 **더보기 → 설정 → 알림 켜기**를 누릅니다. 한 서버에 웹앱 한 대를 등록할 수 있습니다. **테스트 알림**을 누르고 기기를 잠그세요. 약 7초 후 서버가 발송을 시도합니다. 설정에서 발송·수신 기록을 새로고침하면 서비스 수락과 브라우저 수신을 구분할 수 있습니다. Tailscale이 끊기면 수신 확인이 누락될 수 있습니다. **이전 기기 등록 해제**는 기존 수신 기기의 웹 푸시를 중단합니다.
+
+등록하면 집 서버가 브라우저의 구독 주소와 키를 DB 옆 `.webpush` 폴더에 보관합니다. 출력 이상은 브라우저 푸시 서비스를 통해 암호화한 일반 문구로 보냅니다. 정비 알림은 ntfy가 설정되면 ntfy를 우선합니다. 앱을 열어 둔 동안의 시스템 알림은 별도로 켤 수 있습니다. 연결이 끊기면 홈 화면의 기본 화면만 다시 열 수 있고, 사진·조회 결과·저장 요청은 오프라인 캐시에 넣지 않습니다.
+
 ![동일한 서버의 출력을 보여 주는 원격 대시보드와 iPhone 시뮬레이터. 합성 시연 화면](../assets/portfolio/printowl-overview.png)
 
 **Mac**　가장 빠른 확인 방법은 Tailscale을 연결한 Mac 브라우저에서 집 PC의 HTTPS 주소를 여는 것입니다. Apple Silicon Mac에서 앱을 직접 빌드하려면 Xcode 명령줄 도구와 [uv](https://docs.astral.sh/uv/getting-started/installation/)를 준비하고 Mac의 `portfolio/printowl` 폴더에서 실행합니다.
@@ -230,12 +236,37 @@ curl -fsS -H "Origin: $server" -H 'Content-Type: application/json' \
 <a id="update"></a>
 ## 기존 서버 업데이트
 
-출력하지 않을 때 작업을 중지한 상태에서 `%ProgramData%\printowl`을 비공개 위치에 백업하세요. 설정·키·DB와 관련 파일이 들어 있습니다. 설치된 서버의 동작 상태를 원래대로 돌린 다음, **업데이트할 버전의 소스**에서 다음 명령으로 갱신 ZIP을 만듭니다. 아래 예시는 0.3.0 기준입니다.
+**적용 전에 확인하세요.** Windows 0.5.3 업데이트 도구는 주 프린터의 로컬 녹화 폴더를 설정합니다. 녹화를 원하지 않으면 이 업데이트를 실행하지 마세요. 이미 보조 AI를 사용하거나 새로 사용하려면 아래 [모델 포함 방법](#scout)을 먼저 확인하고 처음부터 모델을 포함해 빌드하세요. 기본 업데이트는 기존 보조 모델을 새 앱 폴더로 옮기지 않습니다. 같은 버전과 같은 푸시 구성으로 다시 실행하면 설치가 생략될 수 있습니다.
+
+출력하지 않을 때 작업을 중지한 상태에서 `%ProgramData%\printowl`을 비공개 위치에 백업하세요. 설정·키·DB와 관련 파일이 들어 있습니다. 설치된 서버의 동작 상태를 원래대로 돌린 다음, 준비된 업데이트 ZIP을 사용하세요. 직접 만들 때는 uv가 설치된 환경에서 **업데이트할 버전의 소스**로 다음 명령을 실행합니다.
 
 ```powershell
 py -3 -m pip wheel --no-deps . --wheel-dir dist
-py -3 packaging\windows\build_upgrade.py dist\printowl-0.3.0-py3-none-any.whl dist
-Get-FileHash dist\printowl-0.3.0-windows-update.zip -Algorithm SHA256
+py -3 packaging\windows\build_upgrade.py dist\printowl-0.5.3-py3-none-any.whl dist --include-push
+Get-FileHash dist\printowl-0.5.3-windows-update-push.zip -Algorithm SHA256
 ```
 
 생성한 `.sha256`과 대조하고 집 PC에서 ZIP 전체를 풀어 `Update-Printowl.cmd`를 실행합니다. 기본 묶음은 ntfy 구성을 지원합니다. APNs 의존성이 필요한 서버는 [iPhone 서명 설정](../ios/README.md)과 `--include-push` 옵션 및 uv를 별도로 확인하세요. 재시작 후 집 PC의 `/healthz`, 원격 화면의 서버 버전과 기존 이력, 새 카메라 수신을 확인합니다.
+
+<a id="drybox"></a>
+### Windows 보관함 BLE
+
+Windows x64의 BLE 수신 라이브러리는 `--include-push`로 만든 업데이트에 포함됩니다. Windows 시작 작업이 서버와 BLE 수신기를 함께 실행한다. 필라멘트 → 보관함 센서 등록에서 확인한 BLE 주소와 원하는 습도 상한을 입력한다. 같은 주소를 등록하면 상한만 변경된다. 스풀의 보관함 센서 항목에서 연결하거나 미지정으로 해제한다. 스풀의 수동 습도 기록은 별도로 남는다.
+
+Windows의 Bluetooth가 켜져 있고 PC가 깨어 있어야 한다. 한 시간 간격으로 5초간 방송하므로 수신을 놓치면 다음 방송을 기다린다. 최근 24회 그래프의 빈 구간은 보간하지 않는다. 첫 등록 또는 마지막 수신 후 75분부터 수신 지연을 표시한다. 경고는 필라멘트 화면에서 확인한다. Bluetooth 수신기 확인 메시지가 지속되면 Windows 장치 상태와 서버 작업 계정의 Bluetooth 접근 가능 여부를 확인한다.
+
+<a id="scout"></a>
+### Windows 녹화와 보조 AI
+
+**영상 저장**　Windows 업데이트 시 표시되는 `Printowl Videos` 경로를 확인하세요. 주 프린터에서 출력 중 새로 받은 화면을 AVI와 주기적인 JPEG로 저장합니다. 판독과 장애 기록은 `timeline.csv`에서 확인합니다. 디스크 여유가 5 GiB 미만이면 영상 쓰기를 중단합니다. 이전 영상은 자동 삭제되지 않습니다. 이 폴더와 서버 DB를 공개 저장소에 넣지 마세요.
+
+**모델 준비**　보조 AI가 필요하면 [Obico 가중치](https://github.com/TheSpaghettiDetective/obico-server/releases/download/ml-models-2026-11-23/model-weights-5a6b1be1fa.onnx)를 받아 [원본 체크섬](https://github.com/TheSpaghettiDetective/obico-server/blob/master/ml_api/model/model-weights.onnx.sha256)을 확인하세요. 빌드 도구도 파일의 SHA-256을 검사합니다. 위에서 wheel을 만든 뒤 모델 파일 경로를 지정해 다음 명령으로 업데이트를 만드세요.
+
+```powershell
+py -3 packaging\windows\build_upgrade.py dist\printowl-0.5.3-py3-none-any.whl dist\scout --include-push --weights .\model-weights-5a6b1be1fa.onnx
+Get-FileHash dist\scout\printowl-0.5.3-windows-update-push.zip -Algorithm SHA256
+```
+
+`dist\scout` 안의 검증값과 대조한 뒤 그 폴더의 ZIP을 사용하세요. 설치할 때 합성 화면으로 모델을 점검합니다. 집 PC의 `/healthz`에서 `scout`을 확인합니다. `off`는 꺼짐, `waiting_layer`는 첫 레이어 대기, `running`은 실행 중입니다. `error`이면 15초 뒤 다시 시도합니다.
+
+**알림 확인**　보조 AI는 같은 출력에서 엉킴이 세 번 연속 의심될 때 카메라 확인을 요청합니다. `timeline.csv`의 `scan`과 `candidate`는 보조 검사 기록입니다. Qwen의 판독이나 iPhone의 알림 수신을 뜻하지 않습니다. [푸시 설정과 수신 시험](#alerts)을 따로 진행하세요.

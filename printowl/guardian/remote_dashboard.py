@@ -5,7 +5,7 @@ import hashlib
 from html import escape
 from importlib.resources import files
 
-from guardian import supply_panel
+from guardian import supply_panel, failure_panel
 from guardian.store import MAINTENANCE_FIELDS, MAINTENANCE_KINDS, MAINTENANCE_PARTS
 
 
@@ -34,6 +34,7 @@ body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at top,
 .brand { display: flex; gap: .65rem; align-items: center; margin: 0 .45rem 1.75rem; font-size: 1.4rem; font-weight: 760; letter-spacing: -.04em; }
 .brand-icon { width: 2.25rem; height: 2.25rem; }
 .brand-icon svg { width: 100%; height: 100%; display: block; }
+.mobile-app { display:inline-block; padding:.6rem; color:var(--accent); font-size:.87rem; }
 nav { display: grid; gap: .3rem; }
 nav a { display: flex; gap: .65rem; align-items: center; padding: .65rem .7rem; border-radius: .6rem; color: var(--muted); text-decoration: none; white-space: nowrap; font-weight: 600; }
 nav a:hover { background: #333236; color: #fff; }
@@ -707,6 +708,7 @@ navigate();
 poll();
 """
 
+_SCRIPT += failure_panel.REMOTE
 _PAGE = f"""<!doctype html>
 <html lang="ko">
 <meta charset="utf-8">
@@ -718,12 +720,13 @@ _PAGE = f"""<!doctype html>
 <aside class="rail">
   <div class="brand"><span class="brand-icon" aria-hidden="true">{_BRAND_ICON}</span>printowl</div>
   <nav aria-label="주 메뉴">{_NAV}</nav>
+  <a href="/app/" class="mobile-app">홈 화면용 웹앱 열기</a>
 </aside>
 <main>
   <header><h1 id="section-title">출력</h1><select id="printer-picker" aria-label="프린터 선택" hidden></select><p id="connection" class="status card-state" role="status">연결 확인 중</p></header>
   <p id="network-hint" role="alert" hidden></p>
   <div id="print-panel" class="print-grid">
-    <section id="camera"><h2>P1S 카메라</h2><img id="frame" alt="P1S 카메라의 최신 프레임" hidden><p id="camera-status" class="status">카메라 확인 중</p></section>
+    <section id="camera"><h2>P1S 카메라</h2><img id="frame" alt="P1S 카메라의 최신 프레임" hidden><p id="camera-status" class="status">카메라 확인 중</p>{failure_panel.HTML}</section>
     <div class="stack">
       <section aria-label="출력 상태">
         <h2 id="job">Bambu Lab P1S</h2><p id="percentage">—</p>

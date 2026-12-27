@@ -373,9 +373,9 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.message = "단일 소재로 슬라이스한 .3mf 파일에서 사용량을 읽습니다."
+        panel.message = "실패 사진은 JPG, PNG, WebP로, 사용량은 3MF로 선택하세요."
         panel.beginSheetModal(for: window) { result in
-            guard result == .OK, let file = panel.url, file.pathExtension.lowercased() == "3mf" else {
+            guard result == .OK, let file = panel.url, ["3mf", "jpg", "jpeg", "png", "webp"].contains(file.pathExtension.lowercased()) else {
                 completionHandler(nil)
                 return
             }

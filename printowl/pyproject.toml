@@ -25,4 +25,4 @@ include-package-data = false
 version = {attr = "guardian.__version__"}
 
 [tool.setuptools.package-data]
-guardian = ["fixtures/mock/*.json", "fixtures/replay/microsd-sample.json", "fixtures/ui/pictogram.svg"]
+guardian = ["fixtures/mock/*.json", "fixtures/replay/microsd-sample.json", "fixtures/ui/pictogram.svg", "pwa/*.html", "pwa/*.js", "pwa/*.css", "pwa/*.png", "pwa/*.webmanifest"]

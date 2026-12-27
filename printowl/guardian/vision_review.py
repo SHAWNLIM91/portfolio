@@ -49,6 +49,9 @@ def review_status(event, normal_event, auto, *, at, window, sent=(), delivered=(
     receipts = {slot for slot in delivered if type(slot) is int and 1 <= slot <= REMINDER_COUNT}
     blockers = pause_blockers(elapsed, active=active, reviewed_normal=reviewed, sent=sent_slots,
                               enabled=enabled, verified=verified)
+    if auto.get("finding") in ("bed_lift", "displaced") or event["detail"].get("finding"):
+        if "pause_disabled" not in blockers:
+            blockers.append("pause_disabled")
     if not continuous:
         blockers.append("job_interrupted")
     if outcome:

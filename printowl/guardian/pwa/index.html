@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#151619">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="printowl">
+  <meta name="application-version" content="__VERSION__">
+  <link rel="manifest" href="/app/manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="apple-touch-icon" href="/app/icon-180.png">
+  <link rel="icon" href="/app/icon-192.png">
+  <link rel="stylesheet" href="/app/app.css">
+  <link rel="stylesheet" href="/app/live.css">
+  <link rel="stylesheet" href="/app/records.css">
+  <title>printowl</title>
+  <script type="module" src="/app/app.js"></script>
+</head>
+<body>
+  <header class="mast">
+    <a href="#print" class="brand"><img src="/app/icon-180.png" width="38" height="38" alt="">printowl</a>
+    <span id="connection" role="status">연결 중</span>
+    <button id="refresh" aria-label="새로고침">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg>
+    </button>
+  </header>
+  <nav id="tabs" aria-label="주 메뉴"></nav>
+  <main>
+    <div class="page-title">
+      <h1>출력</h1>
+      <span id="single"></span>
+      <select aria-label="프린터 선택" id="printers" hidden></select>
+    </div>
+    <div id="issue" role="alert" hidden></div>
+    <div id="warning" class="live-view"></div>
+    <div id="view"><noscript>printowl은 JavaScript가 필요합니다.</noscript></div>
+  </main>
+  <dialog id="menu" aria-labelledby="menu-title">
+    <div class="line"><h2 id="menu-title">더보기</h2><button aria-label="닫기">×</button></div>
+    <nav aria-label="추가 메뉴"></nav>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <template id="preferences">
+    <div class="grid preferences">
+      <section class="stack" id="install">
+        <h2>홈 화면에 추가</h2>
+        <p>iPhone에서는 Safari의 공유 메뉴에서 ‘홈 화면에 추가’를 선택하고 ‘웹 앱으로 열기’를 켜세요. Android에서는 Chrome 메뉴에서 ‘앱 설치’를 선택하세요.</p>
+        <button id="install-button" hidden>이 기기에 설치</button>
+      </section>
+      <section class="stack">
+        <h2>잠금 화면 알림</h2>
+        <p id="push-status" role="status">등록 상태 확인 중…</p>
+        <p class="muted">켜면 이 브라우저의 구독 정보를 집 서버에 저장하고 브라우저 푸시 서비스를 통해 경고를 보냅니다. 사진은 보내지 않습니다.</p>
+        <div class="line">
+          <button id="enable" class="primary" hidden>알림 켜기</button>
+          <button id="test" hidden>테스트 알림</button>
+          <button id="disable" hidden>알림 끄기</button>
+        </div>
+        <p id="history" class="muted"></p>
+        <button id="push-check">발송·수신 기록 새로고침</button>
+        <label class="switch"><input id="foreground" type="checkbox">앱을 보고 있을 때 시스템 알림</label>
+        <p class="muted">같은 기기에 잠금 화면 알림이 등록되면 중복 알림을 생략합니다.</p>
+        <p id="ntfy" class="muted"></p>
+        <button id="ntfy-test" hidden>ntfy 테스트 알림</button>
+      </section>
+      <section class="stack">
+        <h2>서버 연결</h2>
+        <p>현재 서버 <strong id="address"></strong></p>
+        <label>다른 Tailscale HTTPS 주소<input type="url" id="server" placeholder="https://home.example.ts.net:8443" autocapitalize="none" spellcheck="false"></label>
+        <div class="line"><button id="save">주소 저장</button><button id="clear">저장된 주소 지우기</button></div>
+        <a id="open" hidden rel="noreferrer">저장한 서버 열기 ↗</a>
+        <button id="copy" hidden>웹앱 주소 복사</button>
+        <p class="muted">서버마다 홈 화면 아이콘과 알림 등록이 따로 관리됩니다.</p>
+      </section>
+      <section class="stack">
+        <h2>버전 및 호환성</h2>
+        <p>웹앱 __VERSION__</p>
+        <p id="version" role="status"></p>
+        <button id="check">서버 버전 다시 확인</button>
+        <button id="reload">웹앱 다시 불러오기</button>
+      </section>
+    </div>
+  </template>
+</body>
+</html>

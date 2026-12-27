@@ -1,4 +1,4 @@
-"""Opt-in Apple APNs for one iPhone. Provider acceptance is not device receipt."""
+"""Durable single-device notifications and the native Apple APNs provider."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ _TEST_INTERVAL = 30
 _RECEIPT_WINDOW = 120
 _ATTEMPT_RETENTION = 7 * 86400
 _TEST_MESSAGE = "잠금 화면 알림 테스트입니다."
-_VISION_MESSAGE = "필라멘트 이상이 반복 감지됐습니다. 출력을 확인하세요."
+_VISION_MESSAGE = "출력물 이상이 반복 감지됐습니다. 출력을 확인하세요."
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS recipient (
@@ -90,19 +90,19 @@ def _match(value, pattern):
 
 def _registration_id(value):
     if not _match(value, _REGISTRATION_ID):
-        raise ValueError("invalid APNs registration identity")
+        raise ValueError("invalid push registration identity")
     return value
 
 
 def _check_private(info, kind):
     if not kind(info.st_mode) or (os.name == "posix" and
                                  (info.st_mode & 0o077 or info.st_uid != os.geteuid())):
-        raise OSError("APNs credentials and state require an owner-only path")
+        raise OSError("Push credentials and state require an owner-only path")
 
 
 def _open_private(path, flags):
     if path.is_symlink():
-        raise OSError("APNs paths cannot be symlinks")
+        raise OSError("Push paths cannot be symlinks")
     fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         _check_private(os.fstat(fd), stat.S_ISREG)
@@ -158,47 +158,16 @@ class _Transport:
         self.client.close()
 
 
-class NativePush:
-    """Local APNs configuration and durable one-phone delivery-attempt state."""
+class DevicePush:
+    """Share one-device registration, claims and receipt validation across transports."""
 
-    @classmethod
-    def from_config(cls, config_path, state_directory, *, sender=None, clock=None, sleep=None):
-        config_path = Path(config_path)
-        try:
-            raw = _read_private(config_path, 4096)
-        except FileNotFoundError:
-            return None
-        if not supported():
-            raise RuntimeError("native push dependencies are unavailable")
-        config = json.loads(raw)
-        if not isinstance(config, dict) or set(config) != {"team_id", "key_id", "topic", "environment", "private_key"}:
-            raise ValueError("invalid APNs configuration")
-        team, key_id, topic, environment, filename = (config[key] for key in
-                                                      ("team_id", "key_id", "topic", "environment", "private_key"))
-        if (not _match(team, _APPLE_ID) or not _match(key_id, _APPLE_ID) or not _match(topic, _TOPIC)
-                or len(topic) > 255 or environment not in ("development", "production")
-                or not _match(filename, _PRIVATE_KEY_NAME)):
-            raise ValueError("invalid APNs configuration values")
-        key = serialization.load_pem_private_key(_read_private(config_path.with_name(filename), 4096), password=None)
-        if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
-            raise ValueError("APNs requires a P-256 signing key")
-        return cls(state_directory, team, key_id, topic, environment, key, sender=sender, clock=clock, sleep=sleep)
-
-    def __init__(self, directory, team, key_id, topic, environment, key, *, sender, clock, sleep):
+    def __init__(self, directory, *, clock, sleep):
         self.directory = Path(directory)
         self.path = self.directory / "registrations.sqlite3"
-        self.topic = topic
-        self.scope = f"{team}:{topic}:{environment}"
         self.clock = clock or time.time
         self.sleep = sleep or time.sleep
         self.lock = Lock()
         self.ready = False
-        self.transport = None if sender is not None else _Transport(environment, team, key_id, key)
-        self.sender = sender if sender is not None else self.transport.send
-
-    def close(self):
-        if self.transport is not None:
-            self.transport.close()
 
     def _initialize(self):
         with self.lock:
@@ -218,15 +187,13 @@ class NativePush:
                 db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def register(self, registration_id, token):
+    def _save_registration(self, registration_id, token):
         registration_id = _registration_id(registration_id)
-        if not _match(token, _DEVICE_TOKEN):
-            raise ValueError("invalid APNs device token")
         self._initialize()
         with self._database(write=True) as db:
             current = db.execute("SELECT id FROM recipient WHERE singleton = 1").fetchone()
             if current and current[0] != registration_id:
-                raise RegistrationLimitError("one iPhone is already registered")
+                raise RegistrationLimitError("One device is already registered")
             db.execute("INSERT INTO recipient VALUES (1, ?, ?, ?) ON CONFLICT(singleton) DO UPDATE SET "
                        "token=excluded.token, scope=excluded.scope", (registration_id, token, self.scope))
         return True
@@ -252,7 +219,7 @@ class NativePush:
     def record_receipt(self, receipt):
         """Record an authenticated receipt for the current registration's live delivery attempt."""
         if not _match(receipt, _RECEIPT):
-            raise ValueError("invalid APNs receipt")
+            raise ValueError("invalid push receipt")
         if not self.path.is_file():
             return False
         self._initialize()
@@ -274,16 +241,17 @@ class NativePush:
             ).rowcount == 1
 
     def sent_slots(self, incident_id):
-        """Require Apple acceptance of an alert dispatched to the current registration."""
+        """Require provider acceptance of an alert dispatched to the current registration."""
         return self._accepted_slots(incident_id, require_receipt=False)
 
     def delivered_slots(self, incident_id):
-        """Require Apple acceptance and a timely receipt from the current registered iPhone."""
+        """Require provider acceptance and a timely receipt from the current registered device."""
         return self._accepted_slots(incident_id, require_receipt=True)
 
     def _accepted_slots(self, incident_id, *, require_receipt):
         if not _match(incident_id, _INCIDENT_ID):
             raise ValueError("invalid Vision incident")
+        incident_id = self._incident_key(incident_id)
         if not self.path.is_file():
             return ()
         self._initialize()
@@ -297,38 +265,56 @@ class NativePush:
             )
             return tuple(row[0] for row in rows)
 
+    def _test_key(self, bucket):
+        return "test", bucket
+
     def test(self, registration_id, *, delay=0):
         registration_id = _registration_id(registration_id)
         if type(delay) is not int or not 0 <= delay <= 7:
             raise ValueError("test delay must be between 0 and 7 seconds")
         self._initialize()
         now = int(self.clock())
-        slot = now // _TEST_INTERVAL
+        incident_id, slot = self._test_key(now // _TEST_INTERVAL)
         with self._database(write=True) as db:
             recipient = self._recipient(db)
             if not recipient or recipient[0] != registration_id:
-                raise LookupError("iPhone is not registered")
-            previous = db.execute("SELECT MAX(created_at) FROM attempts WHERE id = ? AND scope = ? AND incident_id = 'test'",
+                raise LookupError("Device is not registered")
+            previous = db.execute("SELECT MAX(created_at) FROM attempts WHERE id = ? AND scope = ? "
+                                  "AND (incident_id = 'test' OR incident_id LIKE 'test/%')",
                                   (registration_id, self.scope)).fetchone()[0]
             if (previous is not None and now - previous < _TEST_INTERVAL
-                    or not self._claim(db, recipient[0], "test", slot, now)):
-                raise TestRateLimitError("recent APNs test attempt")
+                    or not self._claim(db, recipient[0], incident_id, slot, now)):
+                raise TestRateLimitError("recent push test attempt")
         if delay:
             self.sleep(delay)
-        return self._deliver(recipient, "test", slot, _TEST_MESSAGE)
+        return self._deliver(recipient, incident_id, slot, _TEST_MESSAGE)
+
+    def send_monitor(self, token, *, current, reason=None):
+        if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{64}", token):
+            raise ValueError("invalid monitor incident")
+        from guardian.push_monitor import monitor_message
+        message = monitor_message(reason)
+        return self._send_once("monitor-" + token, 1, message, current=current)
 
     def send_alert(self, incident_id, slot, *, current=None):
         """Attempt a slot once, including across worker and process restarts."""
         if not _match(incident_id, _INCIDENT_ID) or type(slot) is not int or not 1 <= slot <= 6:
             raise ValueError("invalid Vision incident or reminder slot")
+        return self._send_once(incident_id, slot, _VISION_MESSAGE, current=current)
+
+    def _incident_key(self, incident_id):
+        return incident_id
+
+    def _send_once(self, incident_id, slot, message, *, current):
         if current is not None and not current():
             return 0
+        incident_id = self._incident_key(incident_id)
         self._initialize()
         with self._database(write=True) as db:
             recipient = self._recipient(db)
             if not recipient or not self._claim(db, recipient[0], incident_id, slot, int(self.clock())):
                 return 0
-        return int(self._deliver(recipient, incident_id, slot, _VISION_MESSAGE, current=current))
+        return int(self._deliver(recipient, incident_id, slot, message, current=current))
 
     def _claim(self, db, registration_id, incident_id, slot, now):
         db.execute("DELETE FROM attempts WHERE created_at < ?", (now - _ATTEMPT_RETENTION,))
@@ -339,35 +325,88 @@ class NativePush:
     def _deliver(self, recipient, incident_id, slot, message, *, current=None):
         registration_id, token, generation = recipient
         now = int(self.clock())
+        expires_at = now + _RECEIPT_WINDOW
+        receipt = None
+        needs_receipt = incident_id != "test"
+        with self._database(write=needs_receipt) as db:
+            latest = self._recipient(db)
+            if latest == recipient and needs_receipt:
+                receipt = secrets.token_hex(32)
+                digest = hashlib.sha256(receipt.encode("ascii")).hexdigest()
+                db.execute("INSERT INTO delivery_receipts VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                           (digest, registration_id, self.scope, generation, incident_id, slot, expires_at))
+        status = None
+        if latest != recipient or (current is not None and not current()):
+            outcome = "withdrawn"
+        else:
+            try:
+                status = self._post(token, incident_id, slot, message, receipt, now)
+            except (OSError, httpx.HTTPError):
+                outcome = "unknown"
+            else:
+                outcome = "accepted" if status in self.accepted_statuses else "rejected"
+        with self._database(write=True) as db:
+            if status in self.expired_statuses and self._recipient(db) == recipient:
+                db.execute("DELETE FROM recipient WHERE id = ? AND token = ? AND scope = ?",
+                           (registration_id, token, self.scope))
+            db.execute("UPDATE attempts SET outcome = ? WHERE id = ? AND scope = ? AND incident_id = ? AND slot = ?",
+                       (outcome, registration_id, self.scope, incident_id, slot))
+        return outcome == "accepted"
+
+
+class NativePush(DevicePush):
+    """Local APNs configuration and durable one-phone delivery-attempt state."""
+
+    accepted_statuses = (200,)
+    expired_statuses = (410,)
+
+    @classmethod
+    def from_config(cls, config_path, state_directory, *, sender=None, clock=None, sleep=None):
+        config_path = Path(config_path)
+        try:
+            raw = _read_private(config_path, 4096)
+        except FileNotFoundError:
+            return None
+        if not supported():
+            raise RuntimeError("native push dependencies are unavailable")
+        config = json.loads(raw)
+        if not isinstance(config, dict) or set(config) != {"team_id", "key_id", "topic", "environment", "private_key"}:
+            raise ValueError("invalid APNs configuration")
+        team, key_id, topic, environment, filename = (config[key] for key in
+                                                      ("team_id", "key_id", "topic", "environment", "private_key"))
+        if (not _match(team, _APPLE_ID) or not _match(key_id, _APPLE_ID) or not _match(topic, _TOPIC)
+                or len(topic) > 255 or environment not in ("development", "production")
+                or not _match(filename, _PRIVATE_KEY_NAME)):
+            raise ValueError("invalid APNs configuration values")
+        key = serialization.load_pem_private_key(_read_private(config_path.with_name(filename), 4096), password=None)
+        if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+            raise ValueError("APNs requires a P-256 signing key")
+        return cls(state_directory, team, key_id, topic, environment, key, sender=sender, clock=clock, sleep=sleep)
+
+    def __init__(self, directory, team, key_id, topic, environment, key, *, sender, clock, sleep):
+        super().__init__(directory, clock=clock, sleep=sleep)
+        self.topic = topic
+        self.scope = f"{team}:{topic}:{environment}"
+        self.transport = None if sender is not None else _Transport(environment, team, key_id, key)
+        self.sender = sender if sender is not None else self.transport.send
+
+    def close(self):
+        if self.transport is not None:
+            self.transport.close()
+
+    def register(self, registration_id, token):
+        if not _match(token, _DEVICE_TOKEN):
+            raise ValueError("invalid APNs device token")
+        return self._save_registration(registration_id, token)
+
+    def _post(self, token, incident_id, slot, message, receipt, now):
         collapse_id = hashlib.sha256(f"{incident_id}:{slot}".encode("ascii")).hexdigest()
         expires_at = now + _RECEIPT_WINDOW
         headers = {"apns-topic": self.topic, "apns-push-type": "alert", "apns-priority": "10",
                    "apns-expiration": str(expires_at), "apns-collapse-id": collapse_id,
                    "content-type": "application/json"}
         payload = {"aps": {"alert": {"title": "printowl", "body": message}, "sound": "default"}}
-        with self._database(write=incident_id != "test") as db:
-            latest = self._recipient(db)
-            if latest == recipient and incident_id != "test":
-                receipt = secrets.token_hex(32)
-                digest = hashlib.sha256(receipt.encode("ascii")).hexdigest()
-                db.execute("INSERT INTO delivery_receipts VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-                           (digest, registration_id, self.scope, generation, incident_id, slot, expires_at))
-                payload["aps"]["mutable-content"] = 1
-                payload["printowl_receipt"] = receipt
-        status = None
-        if latest != recipient or (current is not None and not current()):
-            outcome = "withdrawn"
-        else:
-            try:
-                status = self.sender(token, headers, _json(payload), now)
-            except (OSError, httpx.HTTPError):
-                outcome = "unknown"
-            else:
-                outcome = "accepted" if status == 200 else "rejected"
-        with self._database(write=True) as db:
-            if status == 410:
-                db.execute("DELETE FROM recipient WHERE id = ? AND token = ? AND scope = ?",
-                           (registration_id, token, self.scope))
-            db.execute("UPDATE attempts SET outcome = ? WHERE id = ? AND scope = ? AND incident_id = ? AND slot = ?",
-                       (outcome, registration_id, self.scope, incident_id, slot))
-        return outcome == "accepted"
+        if receipt:
+            payload["aps"]["mutable-content"] = 1
+            payload["printowl_receipt"] = receipt
+        return self.sender(token, headers, _json(payload), now)

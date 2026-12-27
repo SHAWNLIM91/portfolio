@@ -1,0 +1,117 @@
+.record-card,
+.record-heading,
+.record-actions,
+.record-editor {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.record-heading,
+.record-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .6rem;
+}
+
+.record-actions {
+  align-items: end;
+}
+
+.record-actions:has([name=month]) {
+  justify-content: flex-start;
+}
+
+.record-actions label {
+  flex: 1 1 8rem;
+  max-width: 24rem;
+}
+
+.record-actions span {
+  align-self: end;
+  padding-block: .75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.record-heading h2 {
+  margin: 0;
+}
+
+.record-heading span {
+  font-size: .86rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.record-card[data-tone=ok] .record-heading span { color: var(--ok); }
+.record-card[data-tone=warn] .record-heading :is(span, h2:only-child),
+.record-error { color: var(--warn); }
+.record-card[data-tone=bad] .record-heading :is(span, h2:only-child) { color: var(--bad); }
+.record-error:empty { display: none; }
+
+.record-card dl {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(48%, 1fr);
+  gap: .6rem 1rem;
+  margin: 1rem 0 0;
+  line-height: 1.5;
+  font-size: .94rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.record-card dt {
+  color: var(--muted);
+  word-break: keep-all;
+}
+
+.record-card dd {
+  margin: 0;
+  text-align: right;
+}
+
+.record-card dd button {
+  display: block;
+  margin: .35rem 0 0 auto;
+}
+
+.record-card p {
+  margin: .7rem 0 0;
+}
+
+.record-editor fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.record-editor form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+.record-editor .record-footer {
+  position: sticky;
+  bottom: 0;
+  padding-block: .6rem;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+
+.record-editor input,
+#supply-panel :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 1rem;
+}
+
+.record-editor :is(h2, p) {
+  margin: 0;
+}
+
+.record-editor .record-error:not(:empty) {
+  margin-bottom: .65rem;
+}

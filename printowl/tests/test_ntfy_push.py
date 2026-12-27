@@ -96,3 +96,20 @@ class NtfyPushTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MonitorNotice(unittest.TestCase):
+    @patch("guardian.ntfy_push.client.HTTPSConnection")
+    def test_recheck_and_one_text_per_gap(self, https):
+        connection = https.return_value
+        connection.getresponse.return_value.__enter__.return_value.status = 200
+        with TemporaryDirectory() as folder:
+            service = NtfyPush("printowl-" + "a"*32, Path(folder)/"attempts.sqlite3")
+            token = "2"*64
+            self.assertTrue(service.send_monitor(token, current=lambda: True))
+            self.assertFalse(service.send_monitor(token, current=lambda: True))
+            self.assertFalse(service.send_monitor("1"*64, current=lambda: False))
+            self.assertEqual(connection.request.call_count, 1)
+            text = connection.request.call_args.args[2].decode()
+            self.assertIn("중단", text)
+            self.assertNotIn(token, text)

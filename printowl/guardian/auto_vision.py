@@ -2,7 +2,7 @@
 
 One background worker periodically asks the parent for the latest eligible camera
 frame, runs the existing local model on it and opens an alert when
-loose filament is seen on two consecutive, distinct, readable frames.
+a matching defect is seen on two consecutive, distinct, readable frames.
 
 Flow per step::
 
@@ -15,7 +15,7 @@ Flow per step::
 Rules (HARNESS Decide/Report, FR-04, FR-07):
 
 * A single suspicious frame is only a warning (``suspect_streak`` = 1). Two
-  consecutive distinct ``loose_filament``/``ok`` findings of the same job whose
+  consecutive distinct matching defects of quality ``ok`` findings of the same job whose
   receipt times are at most ``window`` seconds apart make one alert.
 * The streak resets on: no eligible sample (no print, no fresh camera or status),
   a job change, a model error, low/unknown quality, ``unknown``, ``unreadable`` or
@@ -48,6 +48,7 @@ from print_guardian import timestamp
 FRAME_ID = re.compile(r"[0-9a-f]{64}")
 STATES = ("waiting", "monitoring", "analyzing", "unavailable")
 DEFAULT_WINDOW = 120.0
+DEFECTS = {"loose_filament": "풀린 필라멘트", "bed_lift": "모서리 들뜸", "displaced": "출력물 이탈"}
 RECENT_FRAMES = 256
 OBSERVATION_LIMIT = 240
 JOB_KEY_LIMIT = 256
@@ -117,6 +118,8 @@ class AutoVision:
         self._record_evidence = record_evidence
         self._review_generation = 0
         self._analyze = analyze
+        self.report = self.compare = self._baseline = None
+        self._finding = None
         self.interval = float(interval)
         self.window = float(window)
         self._monotonic = monotonic or time.monotonic
@@ -138,7 +141,9 @@ class AutoVision:
         self._alert = None                  # alert of the current job (kept while the job lasts)
         self._reviewed_incident = None
         self._alert_visible = False
+        self.inflight = None
         self._last_inference = None
+        self._priority = None
         self._recent = deque(maxlen=RECENT_FRAMES)
         self._counts = {"analyzed": 0, "duplicates_skipped": 0, "rate_limited": 0, "errors": 0,
                         "discarded_after_change": 0, "alerts": 0}
@@ -182,9 +187,11 @@ class AutoVision:
     # ---- state helpers (caller holds _lock) ---------------------------------------
     def _reset_streak(self):
         self._streak = []
+        self._finding = None
 
     def _switch_job(self, job_key):
         if job_key != self._job_key:
+            self._baseline = None
             self._job_key = job_key
             self._reset_streak()
             self._alert = None
@@ -195,13 +202,16 @@ class AutoVision:
 
     def _switch_segment(self, segment):
         if segment != self._segment:
+            self._baseline = None
             self._segment = segment
             self._reset_streak()
             self._observation = None
             self._received_at = None
 
     def _no_sample(self, state="waiting", error=None):
+        self._priority = None
         self._reset_streak()
+        self._baseline = None
         self._state = state
         self._error = ERRORS[error] if error else None
         self._observation = None
@@ -214,6 +224,7 @@ class AutoVision:
         """Allow a new incident only after collecting a new pair of frames."""
         with self._lock:
             if self._job_key == job_key:
+                self._baseline = None
                 self._review_generation += 1
                 self._reviewed_incident = incident_id
                 self._alert = None
@@ -242,7 +253,12 @@ class AutoVision:
             return self._step()
         finally:
             with self._lock:
+                self.inflight = None
                 self._busy = False
+
+    def prioritize(self, sample, changed):
+        with self._lock:
+            self._priority = (sample.job_key, sample.segment, self._monotonic(), changed)
 
     def _step(self):
         sample, error = self._sample()
@@ -254,6 +270,8 @@ class AutoVision:
             if sample is None:
                 self._no_sample("unavailable" if error else "waiting", error)
                 return False
+            if self.interval >= 300 and (sample.job_key, sample.segment) != (self._job_key, self._segment):
+                self._last_inference = None
             self._switch_job(sample.job_key)
             self._switch_segment(sample.segment)
             self._alert_visible = self._alert is not None
@@ -262,19 +280,33 @@ class AutoVision:
                 if self._state != "unavailable":
                     self._state = "monitoring"
                 return False
-            if self._last_inference is not None and now - self._last_inference < self.interval:
+            hint = self._priority
+            urgent = hint and hint[:2] == (sample.job_key, sample.segment) and 0 <= now - hint[2] <= 10
+            follow = self.interval >= 300 and (self._streak or self._error)
+            interval = min(2, self.interval) if urgent else (10 if follow else self.interval)
+            if self._last_inference is not None and now - self._last_inference < interval:
                 self._counts["rate_limited"] += 1
                 if self._state != "unavailable":
                     self._state = "monitoring"
                 return False
+            self._priority = None
             self._recent.append(sample.frame_id)
+            self.inflight = (sample.job_key, sample.segment, now)
             self._last_inference = now
             self._state = "analyzing"
             job_key = sample.job_key
             generation = self._review_generation
 
+            # Avoid doubling every CPU prompt. Compare periodically and on the
+            # follow-up to a suspected displacement. Retain a stable footprint.
+            compare_due = (urgent and hint[3]) or (self.interval < 300 and self._counts["analyzed"] % 3 == 1) or self._finding == "displaced"
+            prior = self._baseline if compare_due else None
+        started = time.monotonic()
         try:
-            result = self._analyze(sample.jpeg)
+            if self.compare and prior and 0 < (timestamp(sample.received_at) - timestamp(prior.received_at)).total_seconds() <= 600:
+                result = self.compare(sample.jpeg, prior.jpeg)
+            else:
+                result = self._analyze(sample.jpeg)
         except Exception:  # noqa: BLE001 - model details are not shown
             result = None
         parsed = _valid_result(result, sample.frame_id)
@@ -293,6 +325,16 @@ class AutoVision:
             if self._stop.is_set():
                 return True
             self._counts["analyzed"] += 1
+            if self.report:
+                changed = (generation != self._review_generation or current is None or
+                           current.job_key != job_key or current.segment != segment)
+                verdict = "discarded" if changed else (failure or parsed[0])
+                if not changed and parsed and parsed[1] != "ok":
+                    verdict = "unreadable"
+                if self.interval >= 300 and verdict in ("unknown", "unreadable", "invalid_result", "model_failed"):
+                    self._last_inference = self._monotonic() - self.interval + 30
+                self.report(sample, verdict, parsed[2] if parsed else ERRORS[failure],
+                            round(1000 * (time.monotonic()-started)))
             if generation != self._review_generation:
                 self._counts["discarded_after_change"] += 1
                 return True
@@ -321,7 +363,14 @@ class AutoVision:
             self._error = None
             self._observation = observation
             self._received_at = received_text
-            if finding == "loose_filament" and quality == "ok":
+            if (finding == "normal" and quality == "ok" and self.compare
+                    and (not self._baseline or prior or
+                         (received - timestamp(self._baseline.received_at)).total_seconds() > 600)):
+                self._baseline = sample
+            if finding in DEFECTS and quality == "ok":
+                if self._finding != finding:
+                    self._reset_streak()
+                self._finding = finding
                 previous = self._streak[-1] if self._streak else None
                 if previous and previous[0] != frame_id and 0 < (received - previous[1]).total_seconds() <= self.window:
                     self._streak = [previous, (frame_id, received, received_text)]
@@ -334,6 +383,10 @@ class AutoVision:
                 return True
             alert = {"id": alert_id(job_key), "title": ALERT_TITLE, "detail": ALERT_DETAIL,
                      "frame_ids": [entry[0] for entry in self._streak], "received_at": self._streak[-1][2]}
+
+            if finding != "loose_filament":
+                alert.update(finding=finding, title=DEFECTS[finding] + " 반복 의심",
+                             detail="서로 다른 두 장에서 같은 징후를 확인했습니다. 카메라와 출력물을 직접 확인하세요. 알림 전용입니다.")
 
         # Persist outside the state lock; the gate keeps stop() from finishing mid-write.
         with self._gate:
@@ -376,6 +429,7 @@ class AutoVision:
                 "alert": dict(alert, frame_ids=list(alert["frame_ids"])) if alert else None,
                 "job_key": self._job_key if self._state != "waiting" or alert else None,
                 "error": self._error,
+                "finding": self._finding,
                 "suspect_streak": len(self._streak),
                 "running": self._thread is not None and self._thread.is_alive() and not self._closed,
                 "checked_at": self._checked_at,

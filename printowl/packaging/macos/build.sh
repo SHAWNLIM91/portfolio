@@ -47,7 +47,7 @@ done <<< "$push_requirements"
 build_python+=(-- python)
 "${build_python[@]}" -m PyInstaller \
     --onedir --name printowl --target-architecture arm64 \
-    --paths "$root" --add-data "$root/guardian/fixtures:guardian/fixtures" \
+    --paths "$root" --add-data "$root/guardian/fixtures:guardian/fixtures" --add-data "$root/guardian/pwa:guardian/pwa" \
     --distpath "$scratch/frozen" --workpath "$scratch/build" --specpath "$scratch/spec" \
     "$root/packaging/macos/entrypoint.py"
 

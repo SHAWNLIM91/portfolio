@@ -50,7 +50,7 @@ def _verify(store, link, keys, attempt):
 def _eligible(app, link, keys, event, state):
     alert = (state.get("auto_vision") or {}).get("alert") or {}
     active = link.active_print()
-    return (app.link is link and app._printer_key() == keys[0]
+    return (not event["detail"].get("finding") and app.link is link and app._printer_key() == keys[0]
             and state.get("job_id") == keys[1] and not keys[1].startswith("lan-run:")
             and alert.get("id") == keys[2] and alert.get("pause_ready") is True
             and active is not None and active[0] == keys[1]

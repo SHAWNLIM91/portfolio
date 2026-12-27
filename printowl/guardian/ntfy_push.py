@@ -14,7 +14,7 @@ from guardian.native_push import _read_private
 
 _TOPIC = re.compile(r"printowl-[a-f0-9]{32}")
 _INCIDENT = re.compile(r"vision-loose-[a-f0-9]{24}")
-_ALERT = "필라멘트 이상이 반복 감지됐습니다. printowl에서 출력을 확인하세요."
+_ALERT = "출력물 이상이 반복 감지됐습니다. printowl에서 출력을 확인하세요."
 _TEST = "printowl 잠금 화면 알림 테스트입니다."
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempts (
@@ -104,6 +104,13 @@ class NtfyPush:
                                  "AND t.slot = attempts.slot AND t.topic_digest = ?)",
                                  (outcome, incident, slot, claimed_at, self._topic_digest)).rowcount
         return changed == 1 and outcome == "accepted"
+
+    def send_monitor(self, token, *, current, reason=None):
+        if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{64}", token):
+            raise ValueError("invalid monitor incident")
+        from guardian.push_monitor import monitor_message
+        message = monitor_message(reason)
+        return self._deliver("monitor-" + token, 1, message, current)
 
     def send_alert(self, incident, slot, *, current=None):
         if not isinstance(incident, str) or _INCIDENT.fullmatch(incident) is None or type(slot) is not int or not 1 <= slot <= 6:

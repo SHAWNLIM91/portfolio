@@ -2,7 +2,7 @@
 
 from itertools import islice
 
-from guardian import inventory, service_due, supplies
+from guardian import inventory, service_due, supplies, recording
 
 from guardian.dashboard_observation import local_time
 from guardian.dashboard_overview import overview_alert
@@ -96,12 +96,13 @@ def _jobs(store, state, month=None, page=1):
         run = store._one("SELECT * FROM material_runs WHERE job_key=? ORDER BY id DESC LIMIT 1", (job["job_key"],))
         usage = inventory.receipt(run, spool) if run else None
         title = current["job_name"] if job["job_key"] == state.get("job_key") else None
-        cards.append(_card(title or "출력 작업", (
+        history = recording.job_notes(store, job["job_key"], run["started"] if run else None)
+        cards.append(_card(title or (run or {}).get("name") or "출력 작업", (
             ("마지막 관측", local_time(job["last_observed_at"])),
             ("진행률", _measure(job["progress_pct"], "%")),
             ("출처", "P1S 직접 수신" if job["source"] == "live-lan" else "정규화된 실기 입력"),
             ("필라멘트", spool.get("product") or spool.get("material") or "미연결"),
-        ), status=JOB_LABELS.get(job["last_state"], "상태 확인 중"), notes=(usage, job.get("result_note"), job.get("user_check_note"))))
+        ) + tuple(("감시 이력", note) for note in history), status=JOB_LABELS.get(job["last_state"], "상태 확인 중"), notes=(usage, job.get("result_note"), job.get("user_check_note"))))
     return cards or [_card("작업 기록", notes=("저장된 실기 작업이 없습니다.",))], meta
 
 

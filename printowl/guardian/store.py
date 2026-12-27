@@ -14,7 +14,7 @@ import sqlite3
 import threading
 
 from print_guardian import timestamp
-from guardian import inventory, service_due
+from guardian import inventory, service_due, drybox, recording
 
 
 SCHEMA = """
@@ -65,6 +65,10 @@ CREATE TABLE IF NOT EXISTS incident_events (
     kind TEXT NOT NULL, observed_at TEXT, detail TEXT NOT NULL,
     created_at TEXT NOT NULL,
     UNIQUE (incident_id, kind, detail)
+);
+CREATE TABLE IF NOT EXISTS vision_failures (
+    device TEXT NOT NULL, digest TEXT NOT NULL, jpeg BLOB NOT NULL, feature BLOB,
+    saved_at TEXT NOT NULL, PRIMARY KEY(device, digest)
 );
 CREATE TABLE IF NOT EXISTS vision_examples (
     device TEXT NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('pending','normal')),
@@ -204,7 +208,7 @@ class Store:
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
-            self._conn.executescript(SCHEMA + inventory.SCHEMA + service_due.SCHEMA)
+            self._conn.executescript(SCHEMA + inventory.SCHEMA + service_due.SCHEMA + drybox.SCHEMA + recording.SCHEMA)
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
                 columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(maintenance)")}
@@ -531,6 +535,49 @@ class Store:
                 " WHERE NOT EXISTS (SELECT 1 FROM incident_events WHERE incident_id = ? AND kind = 'vision_live_alert')",
                 (alert["id"], job_key, alert["received_at"], detail, datetime.now(timezone.utc).isoformat(), alert["id"]),
             )
+
+    def register_failure(self, device, encoded):
+        from guardian import failure_cases
+        if not device:
+            raise ValueError("no printer")
+        jpeg = failure_cases.decode(encoded)
+        feature = failure_cases.features(jpeg)
+        digest = hashlib.sha256(jpeg).hexdigest()
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            cur = self._conn.execute("INSERT OR IGNORE INTO vision_failures VALUES (?, ?, ?, ?, ?)",
+                                     (device, digest, jpeg, feature, now_iso()))
+            self._conn.execute("DELETE FROM vision_failures WHERE device=? AND rowid NOT IN "
+                               "(SELECT rowid FROM vision_failures WHERE device=? ORDER BY rowid DESC LIMIT ?)",
+                               (device, device, failure_cases.LIMIT))
+            return {"added": bool(cur.rowcount), "count": self.failure_count(device)}
+
+    def failure_page(self, device, page):
+        import base64
+        if type(page) is not int or not 0 <= page < 75:
+            raise ValueError("invalid page")
+        with self._lock:
+            count = self.failure_count(device)
+            rows = self._rows("SELECT saved_at, jpeg FROM vision_failures WHERE device=? "
+                              "ORDER BY rowid DESC LIMIT 4 OFFSET ?", (device, page * 4))
+        return {"count": count, "items": [
+            {"saved": row["saved_at"], "photo": base64.b64encode(row["jpeg"]).decode("ascii")}
+            for row in rows]}
+
+    def failure_count(self, device):
+        return self._one("SELECT count(*) AS n FROM vision_failures WHERE device=?", (device,))["n"]
+
+    def failure_reference(self, device, jpeg):
+        from guardian.failure_cases import nearest
+        if not device:
+            return None
+        rows = self._rows("SELECT digest, feature FROM vision_failures WHERE device=? ORDER BY rowid DESC", (device,))
+        selected = nearest(rows, jpeg)
+        if selected:
+            match = self._one("SELECT jpeg FROM vision_failures WHERE device=? AND digest=?",
+                              (device, selected["digest"]))
+            return match["jpeg"] if match else None
+        return None
 
     def stage_vision_example(self, device, incident_id, frame_id, jpeg):
         """Only the second frame of a newly confirmed alert is a review candidate."""

@@ -85,7 +85,7 @@ def camera_panel(snapshot, vision, context):
             f"<p id='camera-receipt' class='note'>{escape(receipt)}</p><p class='note' id='camera-source'>{source}</p>"
             "<div class='observation-action'><form method='post' action='/camera/vision'>" + context
             + f"<button type='submit' id='vision-start'{disabled}>최신 프레임 Vision 테스트</button></form>"
-            "<p class='note'>최신 프레임 한 장에서 풀린 필라멘트를 판독합니다.</p>"
+            "<p class='note'>최신 프레임에서 엉킴·들뜸·이탈 징후를 확인합니다.</p>"
             f"<p class='note' id='vision-result' role='status'>{escape(vision['message'])}</p></div></section>")
 
 

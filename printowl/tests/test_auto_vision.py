@@ -422,3 +422,30 @@ class StopAndThreadTests(AutoVisionCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GeometryTests(AutoVisionCase):
+    def test_matching_geometry_required(self):
+        for finding in ("displaced", "bed_lift"):
+            self.setUp()
+            self.loose("a")
+            self.feed(sample("a"))
+            self.model.findings[jpeg("b")] = (finding, "ok")
+            self.model.findings[jpeg("c")] = (finding, "ok")
+            self.feed(sample("b", 10))
+            self.assertFalse(self.alerts)
+            self.feed(sample("c", 20))
+            self.assertEqual(self.alerts[0][1]["finding"], finding)
+
+    def test_previous_view_never_crosses_interruptions(self):
+        compared = []
+        def pair(jpg, old):
+            compared.append((jpg, old))
+            return self.model(jpg)
+        self.worker.compare = pair
+        self.feed(sample("a"))
+        self.feed(sample("b", 10))
+        self.feed(None)
+        self.feed(sample("c", 20))
+        self.feed(sample("d", 30, OTHER_JOB))
+        self.assertEqual(compared, [(jpeg("b"), jpeg("a"))])

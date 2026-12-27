@@ -1,0 +1,198 @@
+.live-view,
+.live-column {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 1rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 810px) {
+  .live-view { grid-template-columns: minmax(0, 1.45fr) minmax(20rem, 1fr); }
+}
+
+.live-view section {
+  min-width: 0;
+}
+
+.live-view h2,
+.live-view p {
+  margin: 0;
+}
+
+.live-view p:not(:empty) {
+  margin-top: .55rem;
+}
+
+.live-view p:empty {
+  display: none;
+}
+
+.live-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .4rem .8rem;
+}
+
+.live-caption,
+.live-state {
+  color: var(--muted);
+  font-size: .82rem;
+  line-height: 1.5;
+}
+
+.live-state {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  font-weight: 600;
+}
+
+.live-state::before {
+  content: "";
+  width: .45rem;
+  height: .45rem;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.live-active { color: var(--ok); }
+.live-paused { color: var(--warn); }
+.live-failed { color: var(--bad); }
+.live-stale { color: var(--muted); }
+
+.live-camera {
+  padding: 0;
+  overflow: hidden;
+}
+
+.live-camera .live-row {
+  padding: .85rem 1rem;
+}
+
+.live-camera .live-caption {
+  padding-block: .65rem;
+}
+
+.live-media {
+  display: grid;
+  place-items: center;
+  position: relative;
+  aspect-ratio: 16/9;
+  background: #101114;
+  padding: 1rem;
+  color: var(--muted);
+  font-size: .88rem;
+  text-align: center;
+}
+
+.live-media > div {
+  position: absolute;
+  inset: 0;
+}
+
+.live-media img,
+.live-alert img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+}
+
+.live-metrics {
+  margin: .9rem 0;
+  align-items: end;
+}
+
+.live-metrics > strong {
+  font-size: clamp(2.35rem, 10vw, 3.2rem);
+  letter-spacing: -.045em;
+  line-height: 1.05;
+}
+
+.live-metrics > div {
+  display: grid;
+  gap: .2rem;
+  text-align: right;
+}
+
+.live-metrics span {
+  font-size: .8rem;
+  color: var(--muted);
+}
+
+.live-view progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: .5rem;
+  border: 0;
+  border-radius: 1rem;
+  background: var(--border);
+  overflow: hidden;
+  margin: .8rem auto;
+  --fill: var(--accent);
+}
+
+.live-stale progress { --fill: var(--muted); }
+.live-alert progress { --fill: var(--warn); }
+.live-view progress::-webkit-progress-bar { background: var(--border); }
+.live-view progress::-webkit-progress-value { background: var(--fill); border-radius: 1rem; }
+.live-view progress::-moz-progress-bar { background: var(--fill); border-radius: 1rem; }
+
+.live-temperatures {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  color: var(--muted);
+  margin-top: .8rem;
+  font-size: .9rem;
+}
+
+.live-temperatures > div + div {
+  padding-left: 1rem;
+  border-left: 1px solid var(--border);
+}
+
+.live-temperatures strong {
+  display: block;
+  color: #fff;
+  font-size: 1.35rem;
+  margin: .25rem 0;
+}
+
+.live-temperatures small { font-size: .83rem; }
+
+.live-supply .live-row { margin-top: .7rem; }
+.live-supply h2 + div + h2 {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.live-supply canvas {
+  vertical-align: middle;
+  margin-right: .4rem;
+  border: 1px solid var(--muted);
+  border-radius: 50%;
+}
+
+.live-alert {
+  border-color: var(--warn);
+  background: #2d2825;
+}
+
+.live-alert h2,
+.live-alert [data-live="notice"] { color: var(--warn); }
+.live-alert [data-live="error"] { color: var(--bad); }
+.live-alert [data-live="sends"] { white-space: pre-line; }
+.live-confirmed { border-color: var(--accent); background: var(--panel); }
+.live-confirmed h2, .live-confirmed [data-live="notice"] { color: var(--accent); }
+.live-alert figure { margin: .9rem 0; }
+.live-alert img { height: auto; border-radius: .7rem; margin-bottom: .4rem; }
+.live-alert [data-live="actions"], .live-alert .live-row { margin-top: .9rem; }
+.live-alert .live-row button { flex: 1 1 auto; }
+.live-view [hidden] { display: none; }

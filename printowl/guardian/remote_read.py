@@ -16,7 +16,7 @@ from guardian.job_months import valid_month
 from guardian.mobile_live import FRAME_ID, MEASUREMENTS
 from guardian.p1s_camera import MAX_JPEG_BYTES
 from guardian.remote_dashboard import _CSP, _PAGE
-from guardian import inventory, supplies
+from guardian import inventory, supplies, web_app, web_push
 from guardian.native_push import RegistrationLimitError, TestRateLimitError
 from guardian.store import (
     MAINTENANCE_FIELDS, MAINTENANCE_KINDS, SPOOL_FIELDS, HourBaselineConflict, MaintenanceConflict, RegistrationRequestConflict,
@@ -56,6 +56,7 @@ _SPOOL_PATH = "/api/v1/spools"
 _HOURS_PATH = "/api/v1/maintenance/hours"
 _MAINTENANCE_PATH = "/api/v1/maintenance/records"
 _MAINTENANCE_EDIT_PATH = "/api/v1/maintenance/records/edit"
+_FAILURE_PATH = "/api/v1/vision/failure"
 _VISION_NORMAL_PATH = "/api/v1/vision/normal"
 _WRITE_LIMIT = 16 * 1024
 _JSON_CONTENT = re.compile(r"application/json(?:\s*;\s*charset=utf-8)?", re.IGNORECASE)
@@ -266,6 +267,7 @@ def _project_snapshot(envelope):
         "print": view,
         "vision": {
             "state": _text(vision.get("state")),
+            **({"recording": _text(vision["recording"], 90)} if vision.get("recording") else {}),
             "alert": alert_view,
             "observation": _text(vision.get("observation")),
             "received_at": _text(vision.get("received_at")),
@@ -357,7 +359,7 @@ def _project_maintenance_record(value):
 
 
 def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, views=None, register_spool=None,
-                       mark_vision_normal=None, native_push=None, ntfy_push=None, save_hours=None,
+                       register_failure=None, mark_vision_normal=None, native_push=None, ntfy_push=None, web_push_service=None, save_hours=None,
                        register_maintenance=None, update_maintenance=None, fleet=None, evidence=None, supply_store=None):
     """Bind to localhost. Serve authenticates the viewer and replaces identity headers."""
     if (not isinstance(owner, str) or not 1 <= len(owner) <= 254
@@ -367,17 +369,22 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
         raise ValueError("the Tailscale Serve DNS name or its :8443 authority is required")
     origin = f"https://{hostname}"
     write_paths = {path for path, callback in ((_SUPPLY_PATH, supply_store), (_SPOOL_PATH, register_spool),
-                                                (_VISION_NORMAL_PATH, mark_vision_normal),
+                                                (_VISION_NORMAL_PATH, mark_vision_normal), (_FAILURE_PATH, register_failure),
                                                 (_HOURS_PATH, save_hours),
                                                 (_MAINTENANCE_PATH, register_maintenance),
                                                 (_MAINTENANCE_EDIT_PATH, update_maintenance)) if callback is not None}
     capabilities = _REMOTE_CAPABILITIES + (("maintenance_hours",) if save_hours is not None else ())
     if register_maintenance is not None and update_maintenance is not None:
         capabilities += ("maintenance_edit",)
+    if register_failure:
+        capabilities += ("failure_cases",)
     if evidence:
         capabilities += ("vision_feedback",)
     if fleet:
         capabilities += ("multi_printer",)
+    if web_push_service is not None:
+        write_paths |= web_push.WRITE_PATHS
+        capabilities += ("web_push",)
     if native_push is not None:
         write_paths |= _APNS_WRITES
     if ntfy_push is not None:
@@ -399,7 +406,7 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 and self.headers.get_all("Sec-Fetch-Site") in (None, ["same-origin"], ["none"])
             )
 
-        def _reply(self, status, body=b"", content_type="text/plain; charset=utf-8"):
+        def _reply(self, status, body=b"", content_type="text/plain; charset=utf-8", *, csp=_CSP):
             self.send_response_only(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -408,7 +415,7 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", _CSP)
+            self.send_header("Content-Security-Policy", csp)
             if status == 405:
                 self.send_header("Allow", "POST" if self.requestline.split()[1] in write_paths else "GET")
             self.end_headers()
@@ -446,6 +453,21 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 return
             self._reply(200, jpeg, "image/jpeg")
 
+        def _print_view(self):
+            view = _project_snapshot(self.target.remote_snapshot() if self.target else snapshot())
+            alert = view["vision"]["alert"]
+            if web_push_service and alert and _VISION_INCIDENT_ID.fullmatch(alert.get("id") or ""):
+                # Project browser receipts after the control decision. Push database
+                # failures must never prevent a viewer from receiving printer data.
+                try:
+                    channel = web_push_service.for_printer(self.target.printer_id if self.target else "main")
+                    if channel.has_subscriptions():
+                        alert["web_sent"] = len(channel.sent_slots(alert["id"]))
+                        alert["web_received"] = len(channel.delivered_slots(alert["id"]))
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
+            return view
+
         def do_GET(self):
             if not self._allowed():
                 self._reply(403)
@@ -470,6 +492,12 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             if raw_path == "/api/v1/printers" and fleet:
                 self._send_json(fleet.directory)
                 return
+            if self.target is None and raw_path in web_app.ROUTES:
+                self._reply(200, *web_app.asset(raw_path), csp=web_app.CSP)
+                return
+            if raw_path == "/api/v1/webpush/status" and self.target is None:
+                self._send_json(lambda: web_push.status(web_push_service))
+                return
             if raw_path == "/":
                 self._reply(200, _PAGE, "text/html; charset=utf-8")
                 return
@@ -478,7 +506,7 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 self._send_json(lambda: supplies.summary(store, raw_path.split("/")[-1]))
                 return
             if raw_path == "/api/v1/print":
-                self._send_json(lambda: _project_snapshot(self.target.remote_snapshot() if self.target else snapshot()))
+                self._send_json(self._print_view)
                 return
             reader = self.target.remote_view if self.target else views
             if raw_path == "/api/v1/version":
@@ -513,19 +541,20 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
         def _deny_method(self):
             self._reply(405 if self._allowed() else 403)
 
-        def _write_json(self):
+        def _write_json(self, photo=False):
             content_type = self.headers.get_all("Content-Type", [])
             lengths = self.headers.get_all("Content-Length", [])
             if (len(content_type) != 1 or _JSON_CONTENT.fullmatch(content_type[0]) is None
                     or self.headers.get_all("Content-Encoding") is not None):
                 self._reply(415)
                 return None
-            if (len(lengths) != 1 or re.fullmatch(r"[0-9]{1,5}", lengths[0]) is None
+            if (len(lengths) != 1 or re.fullmatch(r"[0-9]{1,6}" if photo else r"[0-9]{1,5}", lengths[0]) is None
                     or self.headers.get_all("Transfer-Encoding") is not None):
                 self._reply(400)
                 return None
             length = int(lengths[0])
-            if length > _WRITE_LIMIT:
+            from guardian.failure_cases import MAX_BODY
+            if length > (MAX_BODY if photo else _WRITE_LIMIT):
                 self._reply(413)
                 return None
             try:
@@ -553,10 +582,19 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
             if self.headers.get_all("Origin") != [origin]:
                 self._reply(403)
                 return
-            data = self._write_json()
+            data = self._write_json(path == _FAILURE_PATH)
             if data is None:
                 return
-            if path == _SUPPLY_PATH:
+            if path in web_push.WRITE_PATHS:
+                if self.target is not None:
+                    self._reply(404)
+                    return
+                code = web_push.action(web_push_service, path, data)
+                if code == 200:
+                    self._send_json(lambda: {"accepted": True})
+                else:
+                    self._reply(code)
+            elif path == _SUPPLY_PATH:
                 try:
                     saved = supplies.save(self.target.store if self.target else supply_store, data)
                 except inventory.Changed:
@@ -575,6 +613,19 @@ def make_remote_server(*, owner, hostname, snapshot, frame, port=DEFAULT_PORT, v
                 self._register_maintenance(data)
             elif path == _MAINTENANCE_EDIT_PATH:
                 self._update_maintenance(data)
+            elif path == _FAILURE_PATH:
+                try:
+                    save = self.target.register_failure if self.target else register_failure
+                    receipt = save(data)
+                except (ValueError, TypeError):
+                    self._reply(400)
+                except Exception:
+                    self._reply(503)
+                else:
+                    if receipt is None:
+                        self._reply(409)
+                    else:
+                        self._send_json(lambda: receipt)
             elif path == _VISION_NORMAL_PATH:
                 self._mark_vision_normal(data)
             elif path == _NTFY_TEST_PATH:

@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
 from guardian import __version__, harness, vision_pause
+from guardian import failure_panel, failure_cases
 from guardian.auto_vision import AutoVision, VisionSample, alert_id
 from guardian.dashboard_observation import (CAMERA_POLL_SCRIPT, OBSERVATION_CSS, camera_panel, local_time, render_weather,
                                             weather_metadata, weather_readings, weather_settings)
@@ -81,7 +82,7 @@ SOURCE = {"mock": "모의", "replay": "재생", "live": "Live(정규화 입력)"
 SAME_ORIGIN_REQUIRED = {
     "/supplies",
     "/studio/open", "/camera/vision", "/weather/location", "/weather/clear", "/weather/record",
-    "/vision/normal", "/vision/forget", "/printer/add", "/printer/register", "/printer/retry", "/printer/remove", "/microsd/checks",
+    "/vision/failure", "/vision/normal", "/vision/forget", "/printer/add", "/printer/register", "/printer/retry", "/printer/remove", "/microsd/checks",
 }
 TRANSPORT = {"accepted": "통신 수락", "failed": "전송 실패", "unknown": "전송 결과 미확인", None: "미전송"}
 VERIFICATION = {"paused_observed": "일시정지 관측 · 검증 완료", "unknown": "결과 미확인", "failed": "실패", None: "—"}
@@ -93,7 +94,8 @@ EVENT_KIND = {
     "verification_failed": "상태 확인 · 실패", "microsd_read_write_error": "microSD 읽기·쓰기 오류",
     "prolonged_pause": "장시간 일시정지", "temperature_sustained_while_paused": "일시정지 중 고온 지속",
     "connection_lost": "연결 유실", "monitoring_unavailable": "감시 불가",
-    "vision_live_alert": "자동 Vision · 풀린 필라멘트 반복 의심",
+    "vision_monitor_gap": "출력 감시 중단",
+    "vision_live_alert": "자동 Vision · 출력 이상 반복 의심",
 }
 
 # Updates only the LAN panel's text nodes (textContent, no HTML), so forms and typed input are never replaced.
@@ -311,16 +313,18 @@ class App:
         self.pause_adapter = pause_adapter
         self.next_example_cleanup = datetime.min.replace(tzinfo=timezone.utc)
         self._reference_failed = False
+        self._compare_available = True
         self._vision_result = None
         self.push_sends = None
         self.push_delivery = None
+        self.scout = self.recorder = None
         self.auto_vision = AutoVision(self._vision_sample, self._record_vision_alert, analyze=self._analyze_automatically,
                                       record_evidence=self._record_vision_alert)
 
     def _connections(self):
         return self.printer_setup.active() if self.printer_setup else self._static_connections
 
-    def _vision_sample(self):
+    def _vision_sample(self, *, recording=False):
         link, camera = self._connections()
         if not link or not camera:
             return None
@@ -328,6 +332,8 @@ class App:
         if not active:
             return None
         job_id, started_at = active
+        if self.scout and not recording and not link.layer_started(active):
+            return None
         frame = camera.latest_frame()
         received_at = timestamp(frame.received_at) if frame else None
         if (received_at is None or received_at < started_at or self._connections() != (link, camera)
@@ -335,15 +341,44 @@ class App:
             return None
         return VisionSample(f"live-lan:{job_id}", frame.frame_id, frame.received_at, frame.jpeg, started_at.isoformat())
 
-    def _analyze_automatically(self, jpeg):
+    def register_failure(self, data):
+        if isinstance(data, dict) and set(data) == {"page"}:
+            key = self._printer_key()
+            return self.store.failure_page(key, data["page"]) if key else None
+        if not isinstance(data, dict) or set(data) != {"photo"}:
+            raise ValueError("expected photo")
+        key = self._printer_key()
+        if not key:
+            return None
+        return self.store.register_failure(key, data["photo"])
+
+    def _with_failure(self, jpeg, reference=None, earlier=None):
+        failure = self.store.failure_reference(self._printer_key(), jpeg)
+        if failure:
+            result = analyze_frame(jpeg, failure=failure, reference=reference, earlier=earlier)
+            if not result.get("error"):
+                return result
+        return None
+
+    def _analyze_automatically(self, jpeg, earlier=None):
         with self._vision_lock:
             reference = self.store.vision_example(self._printer_key())
+            example_result = self._with_failure(jpeg, reference, earlier if not reference and self._compare_available else None)
+            if example_result:
+                self._reference_failed = False
+                return example_result
             if reference:
                 result = analyze_frame(jpeg, reference=reference)
                 self._reference_failed = bool(result.get("error"))
                 if not self._reference_failed:
                     return result
                 # Older local models may reject more than one image.
+            elif earlier is not None and self._compare_available:
+                result = analyze_frame(jpeg, earlier=earlier)
+                if not result.get("error"):
+                    return result
+                # Don't repeatedly block the CPU for an unsupported image pair.
+                self._compare_available = False
             return analyze_frame(jpeg)
 
     def vision_evidence(self, incident_id):
@@ -383,6 +418,8 @@ class App:
                     return False
                 alert["segment"] = sample.segment
             self.store.record_live_vision_alert(job_key, alert)
+            if self.recorder:
+                self.recorder.notice(job_key, "alert", alert["title"])
             if sample:
                 self.store.stage_vision_example(device, alert["id"], sample.frame_id, sample.jpeg)
             return alert
@@ -408,7 +445,8 @@ class App:
         auto = state.get("auto_vision", {})
         alert = auto.get("alert")
         return {"version": 1, "print": mobile_snapshot(state), "vision": {
-            "state": auto.get("state", "waiting"), "observation": auto.get("observation"),
+            "state": auto.get("state", "waiting"),
+            "recording": self.recorder.summary if self.recorder else None, "observation": auto.get("observation"),
             "received_at": auto.get("received_at"),
             "alert": {key: alert.get(key) for key in ("id", "title", "detail", "received_at", "reviewed_normal",
                                                      "reminder_number", "pause_ready", "sent_reminders", "delivered_reminders",
@@ -466,14 +504,16 @@ class App:
         busy = self._vision_lock.locked()
         result = self._vision_result
         message = "로컬 모델로 프레임 분석 중…" if busy else result[1] if result and result[0] is camera else ""
+        if self.recorder:
+            snapshot["detail"] += " · " + self.recorder.summary
         snapshot["vision"] = {"busy": busy, "message": message}
         return snapshot
 
     def _analyze_camera(self, camera, frame):
         try:
-            result = analyze_frame(frame.jpeg)
+            result = self._with_failure(frame.jpeg) or analyze_frame(frame.jpeg)
             stamp = local_time(frame.received_at)
-            title = {"normal": "풀린 필라멘트 징후 없음", "loose_filament": "풀린 필라멘트 의심",
+            title = {"bed_lift": "들뜸 의심", "displaced": "이탈 의심", "normal": "특이 징후 없음", "loose_filament": "풀린 필라멘트 의심",
                      "unreadable": "판독 불가", "unknown": "판단 유보"}[result["finding"]]
             description = result["error"] or result["observation"]
             self._vision_result = camera, f"{stamp} 수신 프레임 · {title} · {description}"
@@ -553,7 +593,7 @@ class App:
                     outcome = (None if checking_claim == identity else
                                vision_pause.outcome(self.store, key, result["job_id"], incident, result["events"]))
                     alert = review_status(incident, normal, auto, at=at, window=self.auto_vision.window,
-                                          sent=sent, delivered=delivered, enabled=self.pause_enabled,
+                                          sent=sent, delivered=delivered, enabled=self.pause_enabled and not incident["detail"].get("finding"),
                                           verified=vision_pause.verified_for(self.pause_adapter, link),
                                           continuous=continuous, outcome=outcome,
                                           example=self.store.vision_example_stage(key, identity))
@@ -756,6 +796,8 @@ class App:
         refresh_attr = f" data-refresh='/ui/print-status?scenario={scenario}'" if refresh else ""
         context = form_context(scenario, auto_pause) + "<input type='hidden' name='view' value='print'>"
         camera_html = print_camera(data["camera"], camera["vision"], context, live=live)
+        if scenario == "lan":
+            camera_html = camera_html.replace("</section>", failure_panel.LOCAL + "</section>", 1)
         return ("<p class='note'>비전이 엉킴을 놓칠 수 있습니다. 카메라로도 확인하세요.</p><div class='print-grid'>"
                 f"{camera_html}"
                 f"<div id='dashboard-live' class='print-summary'{refresh_attr}>{self._vision_card(state)}{render_print_status(data, alert)}</div></div>"
@@ -1394,7 +1436,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.OK, json.dumps(body, ensure_ascii=False, indent=2), "application/json; charset=utf-8")
             elif url.path == "/healthz":
                 self._send(HTTPStatus.OK, json.dumps({"ok": True, "release": __version__, "real_device": False,
-                                                      "lan_link": self.app.link_snapshot()["state"]}),
+                                                      "lan_link": self.app.link_snapshot()["state"],
+                                                      "scout": self.app.scout.status if self.app.scout else "off",
+                                                      "video": self.app.recorder.status if self.app.recorder else "off",
+                                                      "video_bytes": self.app.recorder.video_bytes if self.app.recorder else 0,
+                                                      "issue": self.app.recorder.issue if self.app.recorder else None,
+                                                      "qwen": self.app.recorder.qwen
+                                                      if self.app.recorder else "off"}),
                            "application/json; charset=utf-8")
             else:
                 self._send(HTTPStatus.NOT_FOUND, "<p>없는 경로입니다. <a href='/'>대시보드</a></p>")
@@ -1417,6 +1465,21 @@ class Handler(BaseHTTPRequestHandler):
             length = -1
         if length < 0:
             self._send(HTTPStatus.BAD_REQUEST, "<p>잘못된 요청 길이입니다.</p>")
+            return
+        if url.path == "/vision/failure":
+            if (not 0 < length <= failure_cases.MAX_BODY or self.headers.get_all("Transfer-Encoding")
+                    or len(self.headers.get_all("Content-Length", [])) != 1
+                    or self.headers.get_content_type() != "application/json"):
+                self._send(400, "")
+                return
+            try:
+                receipt = self.app.register_failure(json.loads(self.rfile.read(length)))
+            except (ValueError, TypeError, RecursionError):
+                self._send(400, "")
+            except sqlite3.Error:
+                self._send(503, "")
+            else:
+                self._send(200 if receipt else 409, json.dumps(receipt), "application/json")
             return
         if length > MAX_BODY:
             self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "<p>입력이 너무 큽니다.</p>")
@@ -1465,8 +1528,9 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
 
     store = Store(db_path)
     link = camera = server = setup = remote = remote_thread = app = push_thread = None
-    fleet = native_push = ntfy_push = push_service = None
+    fleet = native_push = ntfy_push = push_service = web_push_service = None
     push_stopping = Event()
+    receiver = movie_thread = scout_thread = None
     try:
         link = LiveLink(lan_config, secret, store) if lan_config is not None else None
         if camera_enabled and link:
@@ -1480,6 +1544,7 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
             from guardian.push_monitor import watch_push
             from guardian.native_push import NativePush
             from guardian.ntfy_push import NtfyPush
+            from guardian.web_push import WebPush
 
             if str(db_path) != ":memory:":
                 try:
@@ -1498,14 +1563,21 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
                     else:
                         print("ntfy 설정을 확인하세요.", flush=True)
 
+                try:
+                    web_push_service = WebPush.open(database.with_suffix(".webpush"))
+                except (ImportError, OSError, ValueError, RuntimeError, sqlite3.Error):
+                    if on_notice:
+                        on_notice("웹 푸시를 시작할 수 없습니다. 서버의 알림 구성을 확인하세요.")
+
             try:
                 remote = make_remote_server(snapshot=app.remote_snapshot, frame=app.remote_frame, views=app.remote_view,
                                             register_spool=app.store.register_remote_spool, supply_store=app.store,
                                             save_hours=app.store.save_hour_baseline,
                                             register_maintenance=app.store.register_remote_maintenance,
                                             update_maintenance=app.store.update_maintenance,
+                                            register_failure=app.register_failure,
                                             mark_vision_normal=app.mark_vision_normal, evidence=app.vision_evidence,
-                                            native_push=native_push, ntfy_push=ntfy_push,
+                                            native_push=native_push, ntfy_push=ntfy_push, web_push_service=web_push_service,
                                             fleet=fleet, **remote_config)
             except (OSError, ValueError) as error:
                 if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
@@ -1538,12 +1610,33 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
             print("%s · 대시보드: %s · 저장소: %s · %s" % (APP_NAME, address, db_path, status), flush=True)
         if camera:
             camera.start()
+        if sys.platform == "win32" and camera:
+            from guardian.recording import Recorder
+            location = Path(__file__).resolve().parent.parent / "recording-path.txt"
+            if location.with_name("obico.onnx").is_file():
+                from guardian.fast_vision import Scout
+                app.scout = Scout(app)
+                app.auto_vision.interval = 300
+                scout_thread = Thread(target=app.scout.run, args=(push_stopping,), daemon=True, name="printowl-scout")
+            if location.is_file():
+                app.recorder = Recorder(app, location.read_text(encoding="utf-8-sig").strip())
+                app.auto_vision.report = app.recorder.report
+                app.auto_vision.compare = app._analyze_automatically
+                movie_thread = Thread(target=app.recorder.run, args=(push_stopping,), daemon=True, name="printowl-video")
+                movie_thread.start()
+        if scout_thread:
+            scout_thread.start()
         app.auto_vision.start()
         fleet.restore()
         from guardian.push_monitor import watch_push
         push_thread = Thread(target=watch_push, args=(push_service, app.remote_snapshot, push_stopping),
-                             kwargs={"fleet": fleet}, daemon=True, name="printowl-push")
+                             kwargs={"fleet": fleet, "web_push": web_push_service if remote else None},
+                             daemon=True, name="printowl-push")
         push_thread.start()
+        if sys.platform == "win32" and lan_config is not None:
+            from guardian import drybox
+            receiver = Thread(target=drybox.run, args=(store, push_stopping), daemon=True, name="printowl-ble")
+            receiver.start()
         if on_ready:
             on_ready(server.server_address[1])
         if open_browser:
@@ -1554,6 +1647,12 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
         pass
     finally:
         push_stopping.set()
+        if scout_thread:
+            scout_thread.join(timeout=4)
+        if movie_thread:
+            movie_thread.join(timeout=4)
+        if receiver:
+            receiver.join(timeout=4)
         if push_thread:
             push_thread.join(timeout=8)
         if remote_thread:
@@ -1563,6 +1662,8 @@ def serve(db_path, host="127.0.0.1", port=8765, *, lan_config=None, secret=None,
             remote.server_close()
         if fleet:
             fleet.close()
+        if web_push_service:
+            web_push_service.close()
         if native_push:
             native_push.close()
         if app:
