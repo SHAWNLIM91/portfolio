@@ -1,3 +1,8 @@
+> **[printowl 독립 저장소로 이동](https://github.com/SHAWNLIM91/printowl)** · [최신 릴리스](https://github.com/SHAWNLIM91/printowl/releases/latest) · [이슈](https://github.com/SHAWNLIM91/printowl/issues)
+>
+> 이 폴더는 0.5.3 당시의 기록입니다. 새 설치와 기여는 위 저장소를 이용하세요.
+> This folder preserves the 0.5.3 snapshot. Development continues in [SHAWNLIM91/printowl](https://github.com/SHAWNLIM91/printowl).
+
 <p align="center">
   <img src="assets/printowl-designs/pictogram.svg" width="64" alt=""><br>
   <strong>printowl</strong>
